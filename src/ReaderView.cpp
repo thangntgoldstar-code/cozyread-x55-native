@@ -1,0 +1,1594 @@
+#include "ReaderView.hpp"
+#include "Icons.hpp"
+#define NANOVG_GLES2
+#include <nanovg_gl.h>
+#include <nanovg_gl_utils.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <sstream>
+
+namespace cozy {
+
+namespace {
+
+float smoothStepDecay(float cur, float target, float speed, float dt) {
+  float f = 1.0f - std::exp(-speed * dt);
+  return cur + (target - cur) * f;
+}
+
+std::vector<std::string> splitWords(const std::string& s) {
+  std::vector<std::string> out;
+  std::istringstream iss(s);
+  std::string w;
+  while (iss >> w) out.push_back(std::move(w));
+  return out;
+}
+
+std::string utf8FirstChar(const std::string& s, std::string& outRest) {
+  if (s.empty()) {
+    outRest.clear();
+    return "";
+  }
+  unsigned char c = static_cast<unsigned char>(s[0]);
+  size_t len = 1;
+  if (c < 0x80) len = 1;
+  else if ((c >> 5) == 0x6) len = 2;
+  else if ((c >> 4) == 0xE) len = 3;
+  else len = 4;
+  len = std::min(len, s.size());
+  outRest = s.substr(len);
+  return s.substr(0, len);
+}
+
+struct Vec2 {
+  float x, y;
+};
+
+Vec2 quadPt(Vec2 p0, Vec2 c, Vec2 p1, float t) {
+  float inv = 1.0f - t;
+  return {
+    inv * inv * p0.x + 2.0f * inv * t * c.x + t * t * p1.x,
+    inv * inv * p0.y + 2.0f * inv * t * c.y + t * t * p1.y
+  };
+}
+
+} // namespace
+
+ReaderView::~ReaderView() {
+  if (curFbo_) nvgluDeleteFramebuffer(curFbo_);
+  if (oldFbo_) nvgluDeleteFramebuffer(oldFbo_);
+  if (newFbo_) nvgluDeleteFramebuffer(newFbo_);
+}
+
+void ReaderView::shutdown(Gfx& gfx) {
+  gfx.freeFbo(curFbo_); curFbo_ = nullptr;
+  gfx.freeFbo(oldFbo_); oldFbo_ = nullptr;
+  gfx.freeFbo(newFbo_); newFbo_ = nullptr;
+}
+
+void ReaderView::invalidateSpreadCache() {
+  curCacheSig_.clear();
+}
+
+void ReaderView::update(float dt, const ReaderRenderContext& ctx) {
+  if (lastBookId_ != ctx.book.id) {
+    lastBookId_ = ctx.book.id;
+    animRotationDeg_ = static_cast<float>(ctx.settings.rotation);
+    hudSlide_ = ctx.showHud ? 1.0f : 0.0f;
+    animZoom_ = ctx.zoomLevel;
+    animPanX_ = ctx.panX;
+    animPanY_ = ctx.panY;
+    turnRunning_ = false;
+    activeTurnKey_ = ctx.turnAnimKey;
+    curCacheSig_.clear();
+    tocScrollY_ = 0.0f;
+  }
+
+  // Smooth rotation shortest angle
+  float rotDiff = static_cast<float>(ctx.settings.rotation) - animRotationDeg_;
+  while (rotDiff > 180.0f) rotDiff -= 360.0f;
+  while (rotDiff < -180.0f) rotDiff += 360.0f;
+  animRotationDeg_ += rotDiff * (1.0f - std::exp(-18.0f * dt));
+  if (std::fabs(rotDiff) < 0.1f) animRotationDeg_ = static_cast<float>(ctx.settings.rotation);
+
+  hudSlide_ = smoothStepDecay(hudSlide_, ctx.showHud ? 1.0f : 0.0f, 18.0f, dt);
+  if (std::fabs(hudSlide_ - (ctx.showHud ? 1.0f : 0.0f)) < 0.002f) {
+    hudSlide_ = ctx.showHud ? 1.0f : 0.0f;
+  }
+
+  animZoom_ = smoothStepDecay(animZoom_, ctx.zoomLevel, 18.0f, dt);
+  animPanX_ = smoothStepDecay(animPanX_, ctx.panX, 18.0f, dt);
+  animPanY_ = smoothStepDecay(animPanY_, ctx.panY, 18.0f, dt);
+
+  if (ctx.turnAnimKey != activeTurnKey_ && ctx.turnAnimKey > 0) {
+    activeTurnKey_ = ctx.turnAnimKey;
+    int curIdx = std::clamp(ctx.book.currentPage, 0, std::max(0, static_cast<int>(ctx.book.pages.size()) - 1));
+    int fromIdx = std::clamp(ctx.turnFromPage, 0, std::max(0, static_cast<int>(ctx.book.pages.size()) - 1));
+    if (fromIdx != curIdx && ctx.settings.pageTurnMode != PageTurnMode::Instant) {
+      turnRunning_ = true;
+      turnNeedsCapture_ = true;
+      turnElapsed_ = 0.0f;
+      capturedFromPage_ = fromIdx;
+      capturedToPage_ = curIdx;
+    } else {
+      turnRunning_ = false;
+      turnNeedsCapture_ = false;
+    }
+  }
+
+  if (turnRunning_) {
+    float dur = ctx.settings.pageTurnMode == PageTurnMode::Curl
+                    ? 0.45f
+                    : ctx.settings.pageTurnMode == PageTurnMode::Fade
+                          ? 0.30f
+                          : 0.24f;
+    turnElapsed_ += dt / dur;
+    if (turnElapsed_ >= 1.0f) {
+      turnElapsed_ = 1.0f;
+      turnRunning_ = false;
+    }
+  }
+}
+
+void ReaderView::renderSinglePage(NVGcontext* vg,
+                                  Gfx& gfx,
+                                  BookStore& store,
+                                  const BookItem& book,
+                                  const BookPage& page,
+                                  int pageNumDisplay,
+                                  float x,
+                                  float y,
+                                  float w,
+                                  float h,
+                                  const AppSettings& settings,
+                                  const ThemePalette& theme,
+                                  bool compactVertical,
+                                  bool isPortrait,
+                                  bool showHud) {
+  nvgSave(vg);
+  nvgScissor(vg, x, y, w, h);
+
+  if (page.isImagePage || !page.imageKey.empty()) {
+    bool isPdf = (book.format == BookFormat::PDF);
+    nvgBeginPath(vg);
+    nvgRect(vg, x, y, w, h);
+    nvgFillColor(vg, isPdf ? nvgRGBA(0xf8, 0xfa, 0xfc, 255) : nvgRGBA(0x09, 0x0b, 0x10, 255));
+    nvgFill(vg);
+
+    int imgHandle = gfx.getImageHandle(page.imageKey);
+    if (imgHandle > 0) {
+      int iw = 1, ih = 1;
+      gfx.getImageSize(page.imageKey, iw, ih);
+      float pad = 4.0f;
+      float availW = std::max(1.0f, w - pad * 2.0f);
+      float availH = std::max(1.0f, h - pad * 2.0f);
+      float sc = std::min(availW / std::max(1, iw), availH / std::max(1, ih));
+      float dw = iw * sc;
+      float dh = ih * sc;
+      float dx = x + (w - dw) * 0.5f;
+      float dy = y + (h - dh) * 0.5f;
+      NVGpaint p = nvgImagePattern(vg, dx, dy, dw, dh, 0.0f, imgHandle, 1.0f);
+      nvgBeginPath(vg);
+      nvgRect(vg, dx, dy, dw, dh);
+      nvgFillPaint(vg, p);
+      nvgFill(vg);
+    } else {
+      store.requestImageDecode(page.imageKey, isPdf ? 1160 : 1200);
+      char loadMsg[64];
+      std::snprintf(loadMsg, sizeof(loadMsg), "Đang mở trang %d...", pageNumDisplay);
+      nvgFontFace(vg, "mono-semi");
+      nvgFontSize(vg, 11.0f);
+      nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, isPdf ? nvgRGBA(0x64, 0x74, 0x8b, 255) : nvgRGBA(0x94, 0xa3, 0xb8, 255));
+      nvgText(vg, x + w * 0.5f, y + h * 0.5f, loadMsg, nullptr);
+    }
+
+    char numStr[32];
+    std::snprintf(numStr, sizeof(numStr), "%d/%d", pageNumDisplay, book.totalPages);
+    nvgFontFace(vg, "mono");
+    nvgFontSize(vg, 9.5f);
+    nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_BOTTOM);
+    nvgFillColor(vg, isPdf ? nvgRGBA(15, 23, 42, 140) : nvgRGBA(255, 255, 255, 140));
+    nvgText(vg, x + w - 10.0f, y + h - 8.0f, numStr, nullptr);
+
+    nvgRestore(vg);
+    return;
+  }
+
+  // Prose page background
+  nvgBeginPath(vg);
+  nvgRect(vg, x, y, w, h);
+  nvgFillColor(vg, Gfx::toNvg(theme.pageBg));
+  nvgFill(vg);
+
+  float px = compactVertical ? 20.0f : 24.0f;
+  float py = compactVertical ? 12.0f : 16.0f;
+  float contentW = std::max(40.0f, w - px * 2.0f);
+
+  // Header: Chapter & Format
+  nvgFontFace(vg, "sans");
+  nvgFontSize(vg, 10.0f);
+  nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_BASELINE);
+  nvgFillColor(vg, Gfx::toNvg(theme.muted));
+  std::string chapCut = Gfx::truncateEllipsis(vg, page.chapter, contentW - 44.0f);
+  nvgText(vg, x + px, y + py + 9.0f, chapCut.c_str(), nullptr);
+
+  nvgFontFace(vg, "mono");
+  nvgFontSize(vg, 10.0f);
+  nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_BASELINE);
+  nvgText(vg, x + w - px, y + py + 9.0f, formatLabel(book.format), nullptr);
+
+  float curY = y + py + 26.0f;
+  nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_BASELINE);
+  if (!page.heading.empty()) {
+    nvgFontFace(vg, "display");
+    nvgFontSize(vg, compactVertical ? 14.0f : 16.0f);
+    nvgFillColor(vg, Gfx::toNvg(theme.text));
+    auto hLines = Gfx::wrapTextLines(vg, page.heading, contentW);
+    for (const auto& hl : hLines) {
+      nvgText(vg, x + px, curY + 13.0f, hl.c_str(), nullptr);
+      curY += compactVertical ? 19.0f : 22.0f;
+    }
+    curY += compactVertical ? 4.0f : 8.0f;
+  }
+
+  float effFontSize = settings.fontSize *
+                      (compactVertical ? 0.82f : (settings.twoPageSpread && !isPortrait ? 0.86f : 0.96f)) *
+                      (showHud ? 0.92f : 1.0f);
+  float lineH = effFontSize * (compactVertical ? std::min(1.48f, settings.lineHeight) : settings.lineHeight);
+  const char* bodyFont = settings.fontSerif ? "serif" : "sans";
+
+  float maxTextY = y + h - 30.0f;
+  NVGcolor textColor = Gfx::toNvg(theme.text);
+  nvgFillColor(vg, textColor);
+
+  auto drawJustifiedLines = [&](const std::vector<std::string>& lines, float startX, float width) {
+    nvgFontFace(vg, bodyFont);
+    nvgFontSize(vg, effFontSize);
+    for (size_t li = 0; li < lines.size(); ++li) {
+      if (curY + lineH > maxTextY) break;
+      bool isLast = (li + 1 == lines.size());
+      auto words = splitWords(lines[li]);
+      if (!isLast && words.size() > 3) {
+        float totalWordsW = 0.0f;
+        std::vector<float> ww(words.size());
+        for (size_t wi = 0; wi < words.size(); ++wi) {
+          float wb[4];
+          nvgTextBounds(vg, 0, 0, words[wi].c_str(), nullptr, wb);
+          ww[wi] = wb[2] - wb[0];
+          totalWordsW += ww[wi];
+        }
+        float spaceW = std::min(effFontSize * 0.85f,
+                                (width - totalWordsW) / static_cast<float>(words.size() - 1));
+        float wx = startX;
+        for (size_t wi = 0; wi < words.size(); ++wi) {
+          nvgText(vg, wx, curY + effFontSize, words[wi].c_str(), nullptr);
+          wx += ww[wi] + spaceW;
+        }
+      } else {
+        nvgText(vg, startX, curY + effFontSize, lines[li].c_str(), nullptr);
+      }
+      curY += lineH;
+    }
+  };
+
+  for (size_t pIdx = 0; pIdx < page.paragraphs.size(); ++pIdx) {
+    const std::string& para = page.paragraphs[pIdx];
+    bool hasDropCap = (pIdx == 0 && !page.heading.empty() && !compactVertical && para.size() > 1);
+
+    if (hasDropCap) {
+      std::string restText;
+      std::string firstChar = utf8FirstChar(para, restText);
+      float capSize = std::round(effFontSize * 1.65f);
+      nvgFontFace(vg, "display-bold");
+      nvgFontSize(vg, capSize);
+      float cb[4];
+      nvgTextBounds(vg, 0, 0, firstChar.c_str(), nullptr, cb);
+      float capW = (cb[2] - cb[0]) + 4.0f;
+      nvgText(vg, x + px, curY + effFontSize + 2.0f, firstChar.c_str(), nullptr);
+
+      nvgFontFace(vg, bodyFont);
+      nvgFontSize(vg, effFontSize);
+      auto firstLines = Gfx::wrapTextLines(vg, restText, std::max(40.0f, contentW - capW));
+      if (!firstLines.empty() && curY + lineH <= maxTextY) {
+        nvgText(vg, x + px + capW, curY + effFontSize, firstLines[0].c_str(), nullptr);
+        curY += lineH;
+        if (firstLines.size() > 1) {
+          std::string rem;
+          for (size_t j = 1; j < firstLines.size(); ++j) {
+            if (j > 1) rem += ' ';
+            rem += firstLines[j];
+          }
+          auto restLines = Gfx::wrapTextLines(vg, rem, contentW);
+          drawJustifiedLines(restLines, x + px, contentW);
+        }
+      }
+    } else {
+      nvgFontFace(vg, bodyFont);
+      nvgFontSize(vg, effFontSize);
+      auto lines = Gfx::wrapTextLines(vg, para, contentW);
+      drawJustifiedLines(lines, x + px, contentW);
+    }
+
+    curY += compactVertical ? 5.0f : 10.0f;
+    if (curY > maxTextY) break;
+  }
+
+  // Footer
+  float footerLineY = y + h - 24.0f;
+  nvgBeginPath(vg);
+  nvgMoveTo(vg, x + px, footerLineY);
+  nvgLineTo(vg, x + w - px, footerLineY);
+  nvgStrokeColor(vg, Gfx::toNvg(theme.gutter));
+  nvgStrokeWidth(vg, 1.0f);
+  nvgStroke(vg);
+
+  nvgFontFace(vg, "mono");
+  nvgFontSize(vg, 10.0f);
+  nvgFillColor(vg, Gfx::toNvg(theme.muted));
+  nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_BASELINE);
+  std::string titleCut = Gfx::truncateEllipsis(vg, book.title, contentW - 45.0f);
+  nvgText(vg, x + px, y + h - 10.0f, titleCut.c_str(), nullptr);
+
+  char numStr[32];
+  std::snprintf(numStr, sizeof(numStr), "%d/%d", pageNumDisplay, book.totalPages);
+  nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_BASELINE);
+  nvgText(vg, x + w - px, y + h - 10.0f, numStr, nullptr);
+
+  nvgRestore(vg);
+}
+
+void ReaderView::renderSpreadToFbo(Gfx& gfx,
+                                   BookStore& store,
+                                   NVGLUframebuffer*& fb,
+                                   int& fbW,
+                                   int& fbH,
+                                   const BookItem& book,
+                                   int pageIdx,
+                                   float w,
+                                   float h,
+                                   const AppSettings& settings,
+                                   const ThemePalette& theme,
+                                   bool isPortrait,
+                                   bool showHud,
+                                   bool isComic) {
+  float dpr = gfx.dpr();
+  int targetW = std::max(1, static_cast<int>(std::round(w * dpr)));
+  int targetH = std::max(1, static_cast<int>(std::round(h * dpr)));
+  if (!fb || fbW != targetW || fbH != targetH) {
+    fb = gfx.createOrResizeFbo(fb, targetW, targetH);
+    fbW = targetW;
+    fbH = targetH;
+  }
+  if (!fb) return;
+
+  NVGcontext* vg = gfx.vg();
+  nvgluBindFramebuffer(fb);
+  glViewport(0, 0, targetW, targetH);
+  glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+  glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+  nvgBeginFrame(vg, w, h, dpr);
+
+  nvgBeginPath(vg);
+  nvgRect(vg, 0, 0, w, h);
+  nvgFillColor(vg, isComic ? nvgRGBA(0x09, 0x0b, 0x10, 255) : Gfx::toNvg(theme.pageBg));
+  nvgFill(vg);
+
+  int totalP = static_cast<int>(book.pages.size());
+  int safeIdx = totalP > 0 ? std::clamp(pageIdx, 0, totalP - 1) : 0;
+  BookPage fallback;
+  fallback.chapter = book.title;
+  fallback.paragraphs = {"Đang mở nội dung sách..."};
+
+  const BookPage& p1 = (safeIdx < totalP) ? book.pages[safeIdx] : fallback;
+  bool hasP2 = (safeIdx + 1 < totalP);
+
+  if (settings.twoPageSpread && hasP2) {
+    const BookPage& p2 = book.pages[safeIdx + 1];
+    if (isPortrait) {
+      float halfH = h * 0.5f;
+      renderSinglePage(vg, gfx, store, book, p1, safeIdx + 1, 0, 0, w, halfH,
+                       settings, theme, true, isPortrait, showHud);
+      nvgBeginPath(vg);
+      nvgMoveTo(vg, 0, halfH);
+      nvgLineTo(vg, w, halfH);
+      nvgStrokeColor(vg, Gfx::toNvg(theme.gutter));
+      nvgStrokeWidth(vg, 1.0f);
+      nvgStroke(vg);
+      renderSinglePage(vg, gfx, store, book, p2, safeIdx + 2, 0, halfH, w, halfH,
+                       settings, theme, true, isPortrait, showHud);
+    } else {
+      float halfW = w * 0.5f;
+      renderSinglePage(vg, gfx, store, book, p1, safeIdx + 1, 0, 0, halfW, h,
+                       settings, theme, false, isPortrait, showHud);
+      renderSinglePage(vg, gfx, store, book, p2, safeIdx + 2, halfW, 0, halfW, h,
+                       settings, theme, false, isPortrait, showHud);
+
+      NVGpaint gutterGrad = nvgLinearGradient(vg, halfW, 0, halfW + 20.0f, 0,
+                                              Gfx::toNvg(theme.gutter), nvgRGBA(0, 0, 0, 0));
+      nvgBeginPath(vg);
+      nvgRect(vg, halfW, 0, 20.0f, h);
+      nvgFillPaint(vg, gutterGrad);
+      nvgFill(vg);
+
+      nvgBeginPath(vg);
+      nvgMoveTo(vg, halfW, 0);
+      nvgLineTo(vg, halfW, h);
+      nvgStrokeColor(vg, Gfx::toNvg(theme.gutter));
+      nvgStrokeWidth(vg, 1.0f);
+      nvgStroke(vg);
+    }
+  } else {
+    float singleW = std::min(780.0f, w);
+    float singleX = (w - singleW) * 0.5f;
+    renderSinglePage(vg, gfx, store, book, p1, safeIdx + 1, singleX, 0, singleW, h,
+                     settings, theme, false, isPortrait, showHud);
+  }
+
+  nvgEndFrame(vg);
+  nvgluBindFramebuffer(nullptr);
+}
+
+void ReaderView::drawPageCurl(NVGcontext* vg,
+                              float w,
+                              float h,
+                              float rawT,
+                              bool turnNext,
+                              bool twoPageSpread,
+                              const ThemePalette& theme,
+                              bool isComic,
+                              int oldImg,
+                              int newImg) {
+  float p = Gfx::easeInOutSine(rawT);
+  bool darkMode = isComic || theme.isDark;
+  NVGcolor sheetColor = isComic ? nvgRGBA(0x13, 0x18, 0x22, 255) : Gfx::toNvg(theme.pageBg);
+
+  // 1. Base Layer: OLD page snapshot
+  {
+    NVGpaint pat = nvgImagePattern(vg, 0, 0, w, h, 0.0f, oldImg, 1.0f);
+    nvgBeginPath(vg);
+    nvgRect(vg, 0, 0, w, h);
+    nvgFillPaint(vg, pat);
+    nvgFill(vg);
+  }
+
+  if (p > 0.002f) {
+    auto mx = [&](float x) -> float { return turnNext ? x : (w - x); };
+
+    float pBot = std::min(1.0f, p + 0.34f * std::sin(NVG_PI * p));
+    float pTop = std::max(0.0f, p - 0.22f * std::sin(NVG_PI * p));
+
+    float tipBotX = twoPageSpread ? w * (1.0f - pBot) : w * (1.0f - pBot * 2.0f);
+    float tipTopX = twoPageSpread ? w * (1.0f - pTop) : w * (1.0f - pTop * 2.0f);
+
+    float crestBotX = std::max(twoPageSpread ? w * 0.5f : 0.0f, (w + tipBotX) * 0.5f);
+    float crestTopX = std::max(twoPageSpread ? w * 0.5f : 0.0f, (w + tipTopX) * 0.5f);
+
+    float liftBot = std::sin(pBot * NVG_PI) * (h * 0.125f);
+    float liftTop = std::sin(pTop * NVG_PI) * (h * 0.04f);
+
+    float tipBotY = h - liftBot;
+    float tipTopY = liftTop;
+
+    Vec2 fTop{mx(crestTopX), 0.0f};
+    Vec2 fBot{mx(crestBotX), h};
+    Vec2 tTop{mx(tipTopX), tipTopY};
+    Vec2 tBot{mx(tipBotX), tipBotY};
+
+    float foldMidX = (fTop.x + fBot.x) * 0.5f;
+    float foldMidY = h * 0.52f;
+    float foldCtrlX = foldMidX + (turnNext ? -1.0f : 1.0f) * std::sin(p * NVG_PI) * 10.0f;
+
+    Vec2 topArchCtrl{mx((crestTopX + tipTopX) * 0.5f),
+                     std::max(1.0f, tipTopY * 0.15f - std::sin(p * NVG_PI) * 4.0f)};
+    Vec2 outerCtrl{mx((tipTopX + tipBotX) * 0.5f - std::sin(p * NVG_PI) * 12.0f),
+                   (tipTopY + tipBotY) * 0.5f};
+    Vec2 botArchCtrl{mx((tipBotX + crestBotX) * 0.5f - 6.0f),
+                     std::min(h - 1.0f, h - liftBot * 0.2f)};
+
+    float sheenFade = rawT > 0.85f ? std::max(0.0f, 1.0f - (rawT - 0.85f) / 0.15f) : 1.0f;
+
+    // 2. Uncovered NEW page behind fold crease
+    {
+      // Clip to revealed side via scissor-less path fill with newImg
+      nvgSave(vg);
+      nvgBeginPath(vg);
+      if (turnNext) {
+        nvgMoveTo(vg, fTop.x, 0.0f);
+        nvgLineTo(vg, w, 0.0f);
+        nvgLineTo(vg, w, h);
+        nvgLineTo(vg, fBot.x, h);
+        nvgQuadTo(vg, foldCtrlX, foldMidY, fTop.x, 0.0f);
+      } else {
+        nvgMoveTo(vg, 0.0f, 0.0f);
+        nvgLineTo(vg, fTop.x, 0.0f);
+        nvgQuadTo(vg, foldCtrlX, foldMidY, fBot.x, h);
+        nvgLineTo(vg, 0.0f, h);
+      }
+      nvgClosePath(vg);
+      NVGpaint pat = nvgImagePattern(vg, 0, 0, w, h, 0.0f, newImg, 1.0f);
+      nvgFillPaint(vg, pat);
+      nvgFill(vg);
+
+      if (sheenFade > 0.01f) {
+        float fxAvg = (fTop.x + fBot.x) * 0.5f;
+        float sSpan = turnNext ? 42.0f : -42.0f;
+        NVGcolor c0 = darkMode
+                          ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.26f * sheenFade))
+                          : nvgRGBA(40, 28, 12, static_cast<uint8_t>(255 * 0.11f * sheenFade));
+        NVGpaint revShadow = nvgLinearGradient(vg, fxAvg - (turnNext ? 4.0f : -4.0f), h * 0.5f,
+                                               fxAvg + sSpan, h * 0.5f, c0, nvgRGBA(0, 0, 0, 0));
+        nvgFillPaint(vg, revShadow);
+        nvgFill(vg);
+      }
+      nvgRestore(vg);
+    }
+
+    float singleFade = (!twoPageSpread && rawT > 0.82f)
+                           ? std::max(0.0f, 1.0f - (rawT - 0.82f) / 0.18f)
+                           : 1.0f;
+    if (singleFade > 0.01f) {
+      float shadowDx = turnNext ? -1.0f : 1.0f;
+
+      // 3. Soft airborne drop shadow onto old page beneath lifted flap
+      if (sheenFade > 0.01f) {
+        nvgSave(vg);
+        nvgBeginPath(vg);
+        nvgMoveTo(vg, fTop.x, fTop.y);
+        nvgQuadTo(vg, topArchCtrl.x + shadowDx * 10.0f, topArchCtrl.y + 6.0f,
+                  tTop.x + shadowDx * 14.0f, tTop.y + 10.0f);
+        nvgQuadTo(vg, outerCtrl.x + shadowDx * 18.0f, outerCtrl.y + 12.0f,
+                  tBot.x + shadowDx * 14.0f, tBot.y + 12.0f);
+        nvgQuadTo(vg, botArchCtrl.x + shadowDx * 10.0f, botArchCtrl.y + 6.0f,
+                  fBot.x, fBot.y);
+        nvgQuadTo(vg, foldCtrlX, foldMidY, fTop.x, fTop.y);
+        nvgClosePath(vg);
+
+        float tipMidX = (tTop.x + tBot.x) * 0.5f;
+        float tipMidY = (tTop.y + tBot.y) * 0.5f;
+        NVGcolor endCol = darkMode
+                              ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.30f * sheenFade * singleFade))
+                              : nvgRGBA(30, 20, 10, static_cast<uint8_t>(255 * 0.12f * sheenFade * singleFade));
+        NVGpaint dropGrad = nvgLinearGradient(vg, tipMidX + shadowDx * 18.0f, tipMidY + 10.0f,
+                                              foldCtrlX, foldMidY, nvgRGBA(0, 0, 0, 0), endCol);
+        nvgFillPaint(vg, dropGrad);
+        nvgFill(vg);
+        nvgRestore(vg);
+      }
+
+      // 4. Curved 3D Turning Sheet
+      auto traceSheet = [&]() {
+        nvgBeginPath(vg);
+        nvgMoveTo(vg, fTop.x, fTop.y);
+        nvgQuadTo(vg, topArchCtrl.x, topArchCtrl.y, tTop.x, tTop.y);
+        nvgQuadTo(vg, outerCtrl.x, outerCtrl.y, tBot.x, tBot.y);
+        nvgQuadTo(vg, botArchCtrl.x, botArchCtrl.y, fBot.x, fBot.y);
+        nvgQuadTo(vg, foldCtrlX, foldMidY, fTop.x, fTop.y);
+        nvgClosePath(vg);
+      };
+
+      nvgSave(vg);
+      nvgGlobalAlpha(vg, singleFade);
+      traceSheet();
+      nvgFillColor(vg, sheetColor);
+      nvgFill(vg);
+
+      // Strip-map turning page texture onto curved sheet
+      int strips = twoPageSpread ? 22 : 16;
+      float texAlpha = twoPageSpread ? std::min(1.0f, 0.25f + p * 0.75f) : 0.09f;
+      int texImg = twoPageSpread ? newImg : oldImg;
+      float halfW = w * 0.5f;
+
+      for (int i = 0; i < strips; ++i) {
+        float s0 = static_cast<float>(i) / strips;
+        float s1 = static_cast<float>(i + 1) / strips;
+        Vec2 top0 = quadPt(fTop, topArchCtrl, tTop, s0);
+        Vec2 top1 = quadPt(fTop, topArchCtrl, tTop, s1);
+        Vec2 bot0 = quadPt(fBot, botArchCtrl, tBot, s0);
+        Vec2 bot1 = quadPt(fBot, botArchCtrl, tBot, s1);
+
+        float dstX = std::min({top0.x, top1.x, bot0.x, bot1.x});
+        float dstMaxX = std::max({top0.x, top1.x, bot0.x, bot1.x});
+        float dstY = std::min(top0.y, top1.y);
+        float dstMaxY = std::max(bot0.y, bot1.y);
+        float dstW = dstMaxX - dstX;
+        float dstH = dstMaxY - dstY;
+
+        float srcX = twoPageSpread
+                         ? (turnNext ? halfW * (1.0f - s1) : halfW + halfW * s0)
+                         : (turnNext ? w * (1.0f - s1) : w * s0);
+        float srcW = (twoPageSpread ? halfW : w) * (s1 - s0);
+
+        if (dstW >= 0.35f && dstH >= 1.0f && srcW >= 0.35f) {
+          float scaleX = dstW / srcW;
+          float scaleY = dstH / h;
+          float patW = w * scaleX;
+          float patH = h * scaleY;
+          float patOx = dstX - srcX * scaleX;
+          float patOy = dstY;
+
+          nvgBeginPath(vg);
+          nvgMoveTo(vg, top0.x, top0.y);
+          nvgLineTo(vg, top1.x, top1.y);
+          nvgLineTo(vg, bot1.x, bot1.y);
+          nvgLineTo(vg, bot0.x, bot0.y);
+          nvgClosePath(vg);
+          NVGpaint stripPat = nvgImagePattern(vg, patOx, patOy, patW, patH, 0.0f, texImg,
+                                              singleFade * texAlpha);
+          nvgFillPaint(vg, stripPat);
+          nvgFill(vg);
+        }
+      }
+
+      // Cylindrical highlight & bend shading
+      if (sheenFade > 0.01f) {
+        traceSheet();
+        float tipMidX = (tTop.x + tBot.x) * 0.5f;
+        float tipMidY = (tTop.y + tBot.y) * 0.5f;
+        NVGcolor hi = darkMode
+                          ? nvgRGBA(255, 255, 255, static_cast<uint8_t>(255 * 0.12f * sheenFade * 0.78f))
+                          : nvgRGBA(255, 255, 255, static_cast<uint8_t>(255 * 0.38f * sheenFade * 0.78f));
+        NVGcolor sh = darkMode
+                          ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.28f * sheenFade * 0.78f))
+                          : nvgRGBA(60, 42, 20, static_cast<uint8_t>(255 * 0.12f * sheenFade * 0.78f));
+        float midX = tipMidX + (foldCtrlX - tipMidX) * 0.38f;
+        float midY = tipMidY + (foldMidY - tipMidY) * 0.38f;
+        NVGpaint highlightGrad = nvgLinearGradient(vg, tipMidX, tipMidY, midX, midY,
+                                                   nvgRGBA(255, 255, 255, 16), hi);
+        nvgFillPaint(vg, highlightGrad);
+        nvgFill(vg);
+
+        float midX2 = tipMidX + (foldCtrlX - tipMidX) * 0.76f;
+        float midY2 = tipMidY + (foldMidY - tipMidY) * 0.76f;
+        NVGpaint bendGrad = nvgLinearGradient(vg, midX2, midY2, foldCtrlX, foldMidY,
+                                              nvgRGBA(0, 0, 0, 0), sh);
+        nvgFillPaint(vg, bendGrad);
+        nvgFill(vg);
+      }
+      nvgRestore(vg);
+
+      // Delicate paper edge stroke
+      if (sheenFade > 0.01f) {
+        traceSheet();
+        nvgStrokeColor(vg, darkMode
+                               ? nvgRGBA(255, 255, 255, static_cast<uint8_t>(255 * 0.14f * sheenFade * singleFade * 0.85f))
+                               : nvgRGBA(110, 85, 55, static_cast<uint8_t>(255 * 0.16f * sheenFade * singleFade * 0.85f)));
+        nvgStrokeWidth(vg, 0.9f);
+        nvgStroke(vg);
+      }
+
+      // Subtle spine gutter shadow
+      if (twoPageSpread && sheenFade > 0.01f) {
+        NVGcolor cMid = darkMode
+                            ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.28f * sheenFade * 0.8f))
+                            : nvgRGBA(60, 42, 20, static_cast<uint8_t>(255 * 0.11f * sheenFade * 0.8f));
+        NVGpaint gL = nvgLinearGradient(vg, w * 0.5f - 12.0f, 0, w * 0.5f, 0, nvgRGBA(0, 0, 0, 0), cMid);
+        nvgBeginPath(vg);
+        nvgRect(vg, w * 0.5f - 12.0f, 0, 12.0f, h);
+        nvgFillPaint(vg, gL);
+        nvgFill(vg);
+
+        NVGpaint gR = nvgLinearGradient(vg, w * 0.5f, 0, w * 0.5f + 12.0f, 0, cMid, nvgRGBA(0, 0, 0, 0));
+        nvgBeginPath(vg);
+        nvgRect(vg, w * 0.5f, 0, 12.0f, h);
+        nvgFillPaint(vg, gR);
+        nvgFill(vg);
+      }
+    }
+  }
+}
+
+void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& ctx) {
+  NVGcontext* vg = gfx.vg();
+  const ThemePalette& theme = getThemePalette(ctx.settings.readerTheme);
+  bool isPortrait = (ctx.settings.rotation == 90 || ctx.settings.rotation == 270);
+  float virtualW = isPortrait ? LOGICAL_H : LOGICAL_W;
+  float virtualH = isPortrait ? LOGICAL_W : LOGICAL_H;
+
+  float hudTop = hudSlide_ * 40.0f;
+  float hudBot = hudSlide_ * 44.0f;
+  float spreadW = virtualW;
+  float spreadH = std::max(40.0f, virtualH - hudTop - hudBot);
+
+  int totalP = static_cast<int>(ctx.book.pages.size());
+  int curIdx = totalP > 0 ? std::clamp(ctx.book.currentPage, 0, totalP - 1) : 0;
+  bool isComic = (ctx.book.format == BookFormat::CBZ);
+  bool isBookmarked = std::find(ctx.book.bookmarks.begin(), ctx.book.bookmarks.end(), ctx.book.currentPage) !=
+                      ctx.book.bookmarks.end();
+
+  // Request prefetch of current & adjacent pages if CBZ/PDF
+  for (int off : {0, 1, 2, -1}) {
+    int pIdx = curIdx + off;
+    if (pIdx >= 0 && pIdx < totalP && ctx.book.pages[pIdx].isImagePage) {
+      if (gfx.getImageHandle(ctx.book.pages[pIdx].imageKey) == 0) {
+        store.requestImageDecode(ctx.book.pages[pIdx].imageKey,
+                                 ctx.book.format == BookFormat::PDF ? 1160 : 1200);
+      }
+    }
+  }
+
+  // Check if current spread snapshot needs updating
+  bool hasCurImg = (curIdx < totalP && ctx.book.pages[curIdx].isImagePage &&
+                    gfx.getImageHandle(ctx.book.pages[curIdx].imageKey) > 0);
+  bool hasNextImg = (curIdx + 1 < totalP && ctx.book.pages[curIdx + 1].isImagePage &&
+                     gfx.getImageHandle(ctx.book.pages[curIdx + 1].imageKey) > 0);
+
+  char sigBuf[256];
+  std::snprintf(sigBuf, sizeof(sigBuf), "%s|%d|%d|%d|%d|%.1f|%d|%d|%d|%d|%.1f",
+                ctx.book.id.c_str(), curIdx, static_cast<int>(ctx.settings.readerTheme),
+                ctx.settings.fontSize, ctx.settings.twoPageSpread ? 1 : 0,
+                static_cast<float>(ctx.settings.lineHeight), ctx.settings.fontSerif ? 1 : 0,
+                ctx.settings.rotation, ctx.showHud ? 1 : 0,
+                (hasCurImg ? 1 : 0) + (hasNextImg ? 2 : 0), spreadH);
+
+  // If turn animation just started on this frame, capture oldFbo_ and newFbo_
+  if (turnRunning_ && turnNeedsCapture_) {
+    turnNeedsCapture_ = false;
+    renderSpreadToFbo(gfx, store, oldFbo_, oldFboW_, oldFboH_, ctx.book, capturedFromPage_,
+                      spreadW, spreadH, ctx.settings, theme, isPortrait, ctx.showHud, isComic);
+    renderSpreadToFbo(gfx, store, newFbo_, newFboW_, newFboH_, ctx.book, capturedToPage_,
+                      spreadW, spreadH, ctx.settings, theme, isPortrait, ctx.showHud, isComic);
+  }
+  if (curCacheSig_ != sigBuf) {
+    curCacheSig_ = sigBuf;
+    renderSpreadToFbo(gfx, store, curFbo_, curFboW_, curFboH_, ctx.book, curIdx,
+                      spreadW, spreadH, ctx.settings, theme, isPortrait, ctx.showHud, isComic);
+  }
+
+  // Begin main screen NanoVG frame
+  glViewport(0, 0, gfx.fbWidth(), gfx.fbHeight());
+  nvgBeginFrame(vg, LOGICAL_W, LOGICAL_H, gfx.dpr());
+
+  // Outer container background
+  NVGcolor outerBg = isComic ? nvgRGBA(0x09, 0x0b, 0x10, 255) : Gfx::toNvg(theme.bg);
+  nvgBeginPath(vg);
+  nvgRect(vg, 0, 0, LOGICAL_W, LOGICAL_H);
+  nvgFillColor(vg, outerBg);
+  nvgFill(vg);
+
+  // Apply virtual rotated viewport transform centered on (LOGICAL_W/2, LOGICAL_H/2)
+  nvgSave(vg);
+  nvgTranslate(vg, LOGICAL_W * 0.5f, LOGICAL_H * 0.5f);
+  nvgRotate(vg, animRotationDeg_ * NVG_PI / 180.0f);
+  nvgTranslate(vg, -virtualW * 0.5f, -virtualH * 0.5f);
+  nvgScissor(vg, 0, 0, virtualW, virtualH);
+
+  // Virtual viewport background
+  nvgBeginPath(vg);
+  nvgRect(vg, 0, 0, virtualW, virtualH);
+  nvgFillColor(vg, outerBg);
+  nvgFill(vg);
+
+  // BOOK READING AREA (Zoom + Pan inside [0, hudTop, spreadW, spreadH])
+  nvgSave(vg);
+  nvgScissor(vg, 0, hudTop, spreadW, spreadH);
+  nvgBeginPath(vg);
+  nvgRect(vg, 0, hudTop, spreadW, spreadH);
+  nvgFillColor(vg, isComic ? nvgRGBA(0x09, 0x0b, 0x10, 255) : Gfx::toNvg(theme.pageBg));
+  nvgFill(vg);
+
+  nvgSave(vg);
+  float areaCx = spreadW * 0.5f;
+  float areaCy = hudTop + spreadH * 0.5f;
+  nvgTranslate(vg, areaCx + animPanX_, areaCy + animPanY_);
+  nvgScale(vg, animZoom_, animZoom_);
+  nvgTranslate(vg, -spreadW * 0.5f, -spreadH * 0.5f);
+
+  if (turnRunning_ && oldFbo_ && newFbo_) {
+    if (ctx.settings.pageTurnMode == PageTurnMode::Curl) {
+      bool twoP = ctx.settings.twoPageSpread && !isPortrait && (totalP > 1);
+      drawPageCurl(vg, spreadW, spreadH, turnElapsed_, ctx.turnNext, twoP,
+                   theme, isComic, oldFbo_->image, newFbo_->image);
+    } else if (ctx.settings.pageTurnMode == PageTurnMode::Fade) {
+      float p = Gfx::easeOut(turnElapsed_);
+      NVGpaint pOld = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, oldFbo_->image, 1.0f);
+      nvgBeginPath(vg);
+      nvgRect(vg, 0, 0, spreadW, spreadH);
+      nvgFillPaint(vg, pOld);
+      nvgFill(vg);
+      NVGpaint pNew = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, newFbo_->image, p);
+      nvgBeginPath(vg);
+      nvgRect(vg, 0, 0, spreadW, spreadH);
+      nvgFillPaint(vg, pNew);
+      nvgFill(vg);
+    } else if (ctx.settings.pageTurnMode == PageTurnMode::Slide) {
+      float p = Gfx::cubicBezier(turnElapsed_, 0.16f, 1.0f, 0.30f, 1.0f);
+      float offsetX = (ctx.turnNext ? 48.0f : -48.0f) * (1.0f - p);
+      float al = 0.35f + 0.65f * p;
+      NVGpaint pNew = nvgImagePattern(vg, offsetX, 0, spreadW, spreadH, 0.0f, newFbo_->image, al);
+      nvgBeginPath(vg);
+      nvgRect(vg, offsetX, 0, spreadW, spreadH);
+      nvgFillPaint(vg, pNew);
+      nvgFill(vg);
+    }
+  } else if (curFbo_) {
+    NVGpaint pat = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, curFbo_->image, 1.0f);
+    nvgBeginPath(vg);
+    nvgRect(vg, 0, 0, spreadW, spreadH);
+    nvgFillPaint(vg, pat);
+    nvgFill(vg);
+  }
+
+  // Animated Bookmark Silk Ribbon (top-0 right-5 -> x = spreadW - 20 - 16, w=16, h=32 + 6px triangle notch)
+  if (isBookmarked) {
+    float rx = spreadW - 20.0f - 16.0f;
+    NVGpaint rib = nvgLinearGradient(vg, rx, 0, rx, 32.0f,
+                                     nvgRGBA(0xe1, 0x1d, 0x48, 255),
+                                     nvgRGBA(0xbe, 0x12, 0x3c, 255));
+    nvgBeginPath(vg);
+    nvgMoveTo(vg, rx, 0.0f);
+    nvgLineTo(vg, rx + 16.0f, 0.0f);
+    nvgLineTo(vg, rx + 16.0f, 32.0f);
+    nvgLineTo(vg, rx + 8.0f, 38.0f);
+    nvgLineTo(vg, rx, 32.0f);
+    nvgClosePath(vg);
+    nvgFillPaint(vg, rib);
+    nvgFill(vg);
+  }
+
+  nvgRestore(vg);
+  nvgRestore(vg);
+
+  // TOP & BOTTOM HUD BARS (slide vertically with hudSlide_)
+  if (hudSlide_ > 0.01f) {
+    float ty = -40.0f * (1.0f - hudSlide_);
+    nvgSave(vg);
+    nvgGlobalAlpha(vg, hudSlide_);
+
+    // Top bar (h=40, px=12)
+    nvgBeginPath(vg);
+    nvgRect(vg, 0, ty, virtualW, 40.0f);
+    nvgFillColor(vg, nvgRGBA(2, 6, 23, 230));
+    nvgFill(vg);
+    nvgBeginPath(vg);
+    nvgMoveTo(vg, 0, ty + 39.5f);
+    nvgLineTo(vg, virtualW, ty + 39.5f);
+    nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 26));
+    nvgStrokeWidth(vg, 1.0f);
+    nvgStroke(vg);
+
+    // Left: [B] Library + title + format + chapter
+    float cyT = ty + 20.0f;
+    Gfx::drawFlushRect(vg, 12.0f, ty + 9.0f, 44.0f, 22.0f, 4.0f,
+                       nvgRGBA(255, 255, 255, 26), nvgRGBA(0, 0, 0, 0), 0.0f);
+    nvgFontFace(vg, "mono-semi");
+    nvgFontSize(vg, 10.0f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(226, 232, 240, 255));
+    nvgText(vg, 18.0f, cyT, "[B]", nullptr);
+    drawIcon(vg, IconId::Library, 39.0f, cyT - 6.0f, 12.0f, nvgRGBA(125, 211, 252, 255));
+
+    // Right status controls: Battery, Clock, [L2+R2] Bookmark, [X] 2P/1P, [A] Rot°
+    float rxT = virtualW - 12.0f;
+    // Battery
+    {
+      int safeLvl = std::clamp(ctx.battery.level, 0, 100);
+      NVGcolor bCol = ctx.battery.charging ? nvgRGBA(125, 211, 252, 255)
+                      : safeLvl <= 15      ? nvgRGBA(251, 113, 133, 255)
+                      : safeLvl <= 30      ? nvgRGBA(252, 211, 77, 255)
+                                           : nvgRGBA(110, 231, 183, 255);
+      char bStr[16];
+      std::snprintf(bStr, sizeof(bStr), "%d%%", safeLvl);
+      nvgFontFace(vg, "mono");
+      nvgFontSize(vg, 10.0f);
+      nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, bCol);
+      nvgText(vg, rxT, cyT, bStr, nullptr);
+      float bb[4];
+      nvgTextBounds(vg, 0, 0, bStr, nullptr, bb);
+      float bw = bb[2] - bb[0];
+      IconId bic = ctx.battery.charging ? IconId::BatteryCharging
+                   : safeLvl <= 15      ? IconId::BatteryWarning
+                   : safeLvl <= 30      ? IconId::BatteryLow
+                   : safeLvl <= 74      ? IconId::BatteryMedium
+                                        : IconId::BatteryFull;
+      drawIcon(vg, bic, rxT - bw - 18.0f, cyT - 7.0f, 14.0f, bCol);
+      rxT -= bw + 26.0f;
+    }
+
+    nvgFontFace(vg, "mono");
+    nvgFontSize(vg, 10.0f);
+    nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(226, 232, 240, 255));
+    nvgText(vg, rxT, cyT, ctx.clockText.c_str(), nullptr);
+    float clkb[4];
+    nvgTextBounds(vg, 0, 0, ctx.clockText.c_str(), nullptr, clkb);
+    rxT -= (clkb[2] - clkb[0]) + 8.0f;
+
+    // [L2+R2] button
+    float bmW = 64.0f;
+    rxT -= bmW;
+    Gfx::drawFlushRect(vg, rxT, ty + 10.0f, bmW, 20.0f, 4.0f,
+                       isBookmarked ? nvgRGBA(244, 63, 94, 38) : nvgRGBA(0, 0, 0, 0),
+                       nvgRGBA(0, 0, 0, 0), 0.0f);
+    NVGcolor bmCol = isBookmarked ? nvgRGBA(251, 113, 133, 255) : nvgRGBA(203, 213, 225, 255);
+    drawIcon(vg, IconId::Bookmark, rxT + 6.0f, cyT - 6.0f, 12.0f, bmCol);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, bmCol);
+    nvgText(vg, rxT + 22.0f, cyT, "[L2+R2]", nullptr);
+    rxT -= 8.0f;
+
+    // [X] 2P / 1P
+    float lyW = 48.0f;
+    rxT -= lyW;
+    bool twoP = ctx.settings.twoPageSpread;
+    Gfx::drawFlushRect(vg, rxT, ty + 10.0f, lyW, 20.0f, 4.0f,
+                       twoP ? nvgRGBA(16, 185, 129, 38) : nvgRGBA(0, 0, 0, 0),
+                       nvgRGBA(0, 0, 0, 0), 0.0f);
+    NVGcolor lyCol = twoP ? nvgRGBA(110, 231, 183, 255) : nvgRGBA(203, 213, 225, 255);
+    drawIcon(vg, IconId::BookOpen, rxT + 6.0f, cyT - 6.0f, 12.0f, lyCol);
+    nvgFillColor(vg, lyCol);
+    nvgText(vg, rxT + 21.0f, cyT, twoP ? "[X] 2P" : "[X] 1P", nullptr);
+    rxT -= 8.0f;
+
+    // [A] Rot°
+    char rotBuf[24];
+    std::snprintf(rotBuf, sizeof(rotBuf), "[A] %d°", ctx.settings.rotation);
+    float rotW = 54.0f;
+    rxT -= rotW;
+    Gfx::drawFlushRect(vg, rxT, ty + 10.0f, rotW, 20.0f, 4.0f,
+                       nvgRGBA(255, 255, 255, 26), nvgRGBA(0, 0, 0, 0), 0.0f);
+    drawIcon(vg, IconId::RotateCw, rxT + 6.0f, cyT - 6.0f, 12.0f, nvgRGBA(252, 211, 77, 255));
+    nvgFillColor(vg, nvgRGBA(252, 211, 77, 255));
+    nvgText(vg, rxT + 21.0f, cyT, rotBuf, nullptr);
+    rxT -= 10.0f;
+
+    // Left title + format (+ chapter if landscape)
+    float titleLeft = 64.0f;
+    float availTitle = std::max(40.0f, rxT - titleLeft);
+    nvgFontFace(vg, "sans-semi");
+    nvgFontSize(vg, 12.0f);
+    nvgFillColor(vg, nvgRGBA(255, 255, 255, 255));
+    float maxTitleW = isPortrait ? (availTitle - 36.0f) : std::min(availTitle * 0.45f, 220.0f);
+    std::string tCut = Gfx::truncateEllipsis(vg, ctx.book.title, maxTitleW);
+    nvgText(vg, titleLeft, cyT, tCut.c_str(), nullptr);
+    float tb[4];
+    nvgTextBounds(vg, 0, 0, tCut.c_str(), nullptr, tb);
+    float cxPos = titleLeft + (tb[2] - tb[0]) + 8.0f;
+
+    nvgFontFace(vg, "mono-semi");
+    nvgFontSize(vg, 9.5f);
+    nvgFillColor(vg, nvgRGBA(148, 163, 184, 178));
+    nvgText(vg, cxPos, cyT, formatLabel(ctx.book.format), nullptr);
+    cxPos += 30.0f;
+
+    if (!isPortrait && cxPos + 30.0f < rxT && curIdx < totalP) {
+      nvgFontFace(vg, "sans");
+      nvgFontSize(vg, 11.5f);
+      nvgFillColor(vg, nvgRGBA(100, 116, 139, 255));
+      nvgText(vg, cxPos, cyT, "·", nullptr);
+      cxPos += 10.0f;
+      nvgFillColor(vg, nvgRGBA(203, 213, 225, 255));
+      Gfx::drawTextTruncated(vg, cxPos, cyT, rxT - cxPos, ctx.book.pages[curIdx].chapter);
+    }
+
+    // BOTTOM STATUS BAR (h=44, px=12)
+    float by = virtualH - 44.0f * hudSlide_;
+    nvgBeginPath(vg);
+    nvgRect(vg, 0, by, virtualW, 44.0f);
+    nvgFillColor(vg, nvgRGBA(2, 6, 23, 235));
+    nvgFill(vg);
+    nvgBeginPath(vg);
+    nvgMoveTo(vg, 0, by + 0.5f);
+    nvgLineTo(vg, virtualW, by + 0.5f);
+    nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 26));
+    nvgStrokeWidth(vg, 1.0f);
+    nvgStroke(vg);
+
+    float cyB = by + 22.0f;
+    int pct = static_cast<int>(std::round((static_cast<float>(ctx.book.currentPage + 1) /
+                                           std::max(1, ctx.book.totalPages)) *
+                                          100.0f));
+    char pgStr[32], pctStr[16];
+    std::snprintf(pgStr, sizeof(pgStr), "%d/%d", ctx.book.currentPage + 1, ctx.book.totalPages);
+    std::snprintf(pctStr, sizeof(pctStr), "(%d%%)", pct);
+
+    nvgFontFace(vg, "mono-semi");
+    nvgFontSize(vg, 10.5f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(255, 255, 255, 255));
+    nvgText(vg, 12.0f, cyB, pgStr, nullptr);
+    float pb[4];
+    nvgTextBounds(vg, 0, 0, pgStr, nullptr, pb);
+    float pctX = 12.0f + (pb[2] - pb[0]) + 6.0f;
+    nvgFontFace(vg, "mono");
+    nvgFillColor(vg, nvgRGBA(125, 211, 252, 255));
+    nvgText(vg, pctX, cyB, pctStr, nullptr);
+    nvgTextBounds(vg, 0, 0, pctStr, nullptr, pb);
+    float sliderStart = pctX + (pb[2] - pb[0]) + 10.0f;
+
+    // Right buttons: [Select]+EyeOff, [Start]+Sliders, [Y]+List, [R3]+ZoomIn
+    float rxB = virtualW - 12.0f;
+    auto drawBotBtn = [&](const char* lbl, IconId ic, NVGcolor icCol, bool highlight) {
+      nvgFontFace(vg, "mono-semi");
+      nvgFontSize(vg, 10.0f);
+      float lb[4];
+      nvgTextBounds(vg, 0, 0, lbl, nullptr, lb);
+      float btnW = 12.0f + (lb[2] - lb[0]) + 12.0f + 4.0f;
+      rxB -= btnW;
+      Gfx::drawFlushRect(vg, rxB, by + 11.0f, btnW, 22.0f, 4.0f,
+                         highlight ? nvgRGBA(14, 165, 233, 51) : nvgRGBA(255, 255, 255, 20),
+                         highlight ? nvgRGBA(56, 189, 248, 102) : nvgRGBA(0, 0, 0, 0),
+                         highlight ? 1.0f : 0.0f, true);
+      nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, highlight ? nvgRGBA(186, 230, 253, 255) : nvgRGBA(226, 232, 240, 255));
+      nvgText(vg, rxB + 6.0f, cyB, lbl, nullptr);
+      drawIcon(vg, ic, rxB + 6.0f + (lb[2] - lb[0]) + 4.0f, cyB - 6.0f, 12.0f, icCol);
+      rxB -= 6.0f;
+    };
+
+    drawBotBtn("[Select]", IconId::EyeOff,            nvgRGBA(125, 211, 252, 255), true);
+    drawBotBtn("[Start]",  IconId::SlidersHorizontal, nvgRGBA(252, 211, 77, 255),  false);
+    drawBotBtn("[Y]",      IconId::List,              nvgRGBA(110, 231, 183, 255), false);
+    if (ctx.zoomLevel > 1.0f) {
+      char zStr[24];
+      std::snprintf(zStr, sizeof(zStr), "[R3] %d%%", static_cast<int>(std::round(ctx.zoomLevel * 100)));
+      drawBotBtn(zStr, IconId::ZoomIn, nvgRGBA(125, 211, 252, 255), false);
+    } else {
+      drawBotBtn("[R3]", IconId::ZoomIn, nvgRGBA(125, 211, 252, 255), false);
+    }
+
+    // Progress slider bar
+    float sliderEnd = rxB - 4.0f;
+    if (sliderEnd > sliderStart + 24.0f) {
+      float sw = sliderEnd - sliderStart;
+      float tVal = ctx.book.totalPages > 1
+                       ? static_cast<float>(ctx.book.currentPage) / static_cast<float>(ctx.book.totalPages - 1)
+                       : 0.0f;
+      nvgBeginPath(vg);
+      nvgRoundedRect(vg, sliderStart, cyB - 3.0f, sw, 6.0f, 3.0f);
+      nvgFillColor(vg, nvgRGBA(255, 255, 255, 38));
+      nvgFill(vg);
+
+      nvgBeginPath(vg);
+      nvgRoundedRect(vg, sliderStart, cyB - 3.0f, std::max(6.0f, sw * tVal), 6.0f, 3.0f);
+      nvgFillColor(vg, nvgRGBA(56, 189, 248, 255));
+      nvgFill(vg);
+
+      nvgBeginPath(vg);
+      nvgCircle(vg, sliderStart + sw * tVal, cyB, 5.5f);
+      nvgFillColor(vg, nvgRGBA(56, 189, 248, 255));
+      nvgFill(vg);
+    }
+
+    nvgRestore(vg);
+  }
+
+  // QUICK SETTINGS DRAWER ([Start])
+  if (ctx.quickMenuOpen) {
+    nvgBeginPath(vg);
+    nvgRect(vg, 0, 0, virtualW, virtualH);
+    nvgFillColor(vg, nvgRGBA(0, 0, 0, 148));
+    nvgFill(vg);
+
+    float mw = std::min(440.0f, virtualW - 24.0f);
+    float mh = 258.0f;
+    float mx = (virtualW - mw) * 0.5f;
+    float my = (virtualH - mh) * 0.5f;
+    Gfx::drawFlushRect(vg, mx, my, mw, mh, 12.0f,
+                       nvgRGBA(16, 20, 29, 245), nvgRGBA(255, 255, 255, 38), 1.0f, true);
+
+    // Header
+    drawIcon(vg, IconId::SlidersHorizontal, mx + 14.0f, my + 14.0f, 16.0f, nvgRGBA(252, 211, 77, 255));
+    nvgFontFace(vg, "sans-semi");
+    nvgFontSize(vg, 12.0f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(255, 255, 255, 255));
+    nvgText(vg, mx + 38.0f, my + 22.0f, "Tùy chỉnh Nhanh", nullptr);
+
+    nvgFontFace(vg, "mono");
+    nvgFontSize(vg, 9.5f);
+    nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(148, 163, 184, 255));
+    nvgText(vg, mx + mw - 14.0f, my + 22.0f, "[▲▼] Chọn · [◀▶] Đổi · [B] Đóng", nullptr);
+
+    nvgBeginPath(vg);
+    nvgMoveTo(vg, mx + 14.0f, my + 40.0f);
+    nvgLineTo(vg, mx + mw - 14.0f, my + 40.0f);
+    nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 26));
+    nvgStrokeWidth(vg, 1.0f);
+    nvgStroke(vg);
+
+    float ry = my + 50.0f;
+    float rw = mw - 28.0f;
+    float rh = 28.0f;
+    float rgap = 6.0f;
+
+    auto drawRowBg = [&](int rIdx) {
+      bool sel = (ctx.quickMenuIndex == rIdx);
+      Gfx::drawFlushRect(vg, mx + 14.0f, ry, rw, rh, 8.0f,
+                         sel ? nvgRGBA(14, 165, 233, 46) : nvgRGBA(255, 255, 255, 10),
+                         sel ? nvgRGBA(56, 189, 248, 128) : nvgRGBA(0, 0, 0, 0),
+                         sel ? 1.0f : 0.0f, true);
+    };
+
+    // Row 0: Màu nền
+    drawRowBg(0);
+    drawIcon(vg, IconId::Palette, mx + 24.0f, ry + 7.0f, 14.0f, nvgRGBA(253, 164, 175, 255));
+    nvgFontFace(vg, "sans-medium");
+    nvgFontSize(vg, 11.0f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(226, 232, 240, 255));
+    nvgText(vg, mx + 44.0f, ry + 14.0f, "Màu nền", nullptr);
+
+    nvgFontFace(vg, "sans");
+    nvgFontSize(vg, 10.0f);
+    nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(125, 211, 252, 255));
+    nvgText(vg, mx + 14.0f + rw - 10.0f, ry + 14.0f, theme.name, nullptr);
+    float swatchX = mx + 14.0f + rw - 74.0f - 5 * 22.0f;
+    for (int i = 0; i < 5; ++i) {
+      const ThemePalette& tp = getThemePalette(static_cast<ReaderTheme>(i));
+      bool active = (static_cast<int>(ctx.settings.readerTheme) == i);
+      float sx = swatchX + i * 22.0f + 8.0f;
+      float sy = ry + 14.0f;
+      if (active) {
+        nvgBeginPath(vg);
+        nvgCircle(vg, sx, sy, 10.5f);
+        nvgFillColor(vg, nvgRGBA(56, 189, 248, 102));
+        nvgFill(vg);
+      }
+      nvgBeginPath(vg);
+      nvgCircle(vg, sx, sy, active ? 8.5f : 7.5f);
+      nvgFillColor(vg, Gfx::toNvg(tp.pageBg));
+      nvgFill(vg);
+      nvgStrokeColor(vg, active ? nvgRGBA(56, 189, 248, 255) : nvgRGBA(255, 255, 255, 64));
+      nvgStrokeWidth(vg, 1.0f);
+      nvgStroke(vg);
+    }
+    ry += rh + rgap;
+
+    // Row 1: Lật trang
+    drawRowBg(1);
+    drawIcon(vg, IconId::BookCopy, mx + 24.0f, ry + 7.0f, 14.0f, nvgRGBA(110, 231, 183, 255));
+    nvgFontFace(vg, "sans-medium");
+    nvgFontSize(vg, 11.0f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(226, 232, 240, 255));
+    nvgText(vg, mx + 44.0f, ry + 14.0f, "Lật trang", nullptr);
+    {
+      float px = mx + 14.0f + rw - 10.0f;
+      nvgFontSize(vg, 10.0f);
+      for (int i = 3; i >= 0; --i) {
+        PageTurnMode pm = static_cast<PageTurnMode>(i);
+        const char* lbl = pageTurnLabel(pm);
+        bool act = (ctx.settings.pageTurnMode == pm);
+        nvgFontFace(vg, act ? "sans-semi" : "sans-medium");
+        float lb[4];
+        nvgTextBounds(vg, 0, 0, lbl, nullptr, lb);
+        float bw = (lb[2] - lb[0]) + 12.0f;
+        px -= bw;
+        Gfx::drawFlushRect(vg, px, ry + 5.0f, bw, 18.0f, 4.0f,
+                           act ? nvgRGBA(14, 165, 233, 255) : nvgRGBA(255, 255, 255, 20),
+                           nvgRGBA(0, 0, 0, 0), 0.0f);
+        nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+        nvgFillColor(vg, act ? nvgRGBA(2, 6, 23, 255) : nvgRGBA(203, 213, 225, 255));
+        nvgText(vg, px + bw * 0.5f, ry + 14.0f, lbl, nullptr);
+        px -= 4.0f;
+      }
+    }
+    ry += rh + rgap;
+
+    // Row 2: Cỡ chữ
+    drawRowBg(2);
+    drawIcon(vg, IconId::Type, mx + 24.0f, ry + 7.0f, 14.0f, nvgRGBA(165, 180, 252, 255));
+    nvgFontFace(vg, "sans-medium");
+    nvgFontSize(vg, 11.0f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(226, 232, 240, 255));
+    nvgText(vg, mx + 44.0f, ry + 14.0f, "Cỡ chữ", nullptr);
+    {
+      float rRight = mx + 14.0f + rw - 10.0f;
+      Gfx::drawFlushRect(vg, rRight - 28.0f, ry + 5.0f, 28.0f, 18.0f, 4.0f,
+                         nvgRGBA(255, 255, 255, 26), nvgRGBA(0, 0, 0, 0), 0.0f);
+      nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, nvgRGBA(226, 232, 240, 255));
+      nvgText(vg, rRight - 14.0f, ry + 14.0f, "A+", nullptr);
+
+      char fsStr[16];
+      std::snprintf(fsStr, sizeof(fsStr), "%d", ctx.settings.fontSize);
+      nvgFontFace(vg, "mono");
+      nvgFillColor(vg, nvgRGBA(125, 211, 252, 255));
+      nvgText(vg, rRight - 50.0f, ry + 14.0f, fsStr, nullptr);
+
+      Gfx::drawFlushRect(vg, rRight - 98.0f, ry + 5.0f, 28.0f, 18.0f, 4.0f,
+                         nvgRGBA(255, 255, 255, 26), nvgRGBA(0, 0, 0, 0), 0.0f);
+      nvgFontFace(vg, "sans-medium");
+      nvgFillColor(vg, nvgRGBA(226, 232, 240, 255));
+      nvgText(vg, rRight - 84.0f, ry + 14.0f, "A-", nullptr);
+    }
+    ry += rh + rgap;
+
+    // Row 3: Độ sáng
+    drawRowBg(3);
+    drawIcon(vg, IconId::Sun, mx + 24.0f, ry + 7.0f, 14.0f, nvgRGBA(125, 211, 252, 255));
+    nvgFontFace(vg, "sans-medium");
+    nvgFontSize(vg, 11.0f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(226, 232, 240, 255));
+    nvgText(vg, mx + 44.0f, ry + 14.0f, "Độ sáng", nullptr);
+    {
+      int br = std::clamp(ctx.settings.brightness, 20, 100);
+      float tBr = static_cast<float>(br - 20) / 80.0f;
+      float rRight = mx + 14.0f + rw - 10.0f;
+      char brStr[16];
+      std::snprintf(brStr, sizeof(brStr), "%d%%", br);
+      nvgFontFace(vg, "mono");
+      nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, nvgRGBA(125, 211, 252, 255));
+      nvgText(vg, rRight, ry + 14.0f, brStr, nullptr);
+
+      float barX = rRight - 40.0f - 96.0f;
+      nvgBeginPath(vg);
+      nvgRoundedRect(vg, barX, ry + 11.5f, 96.0f, 5.0f, 2.5f);
+      nvgFillColor(vg, nvgRGBA(255, 255, 255, 38));
+      nvgFill(vg);
+      nvgBeginPath(vg);
+      nvgRoundedRect(vg, barX, ry + 11.5f, 96.0f * tBr, 5.0f, 2.5f);
+      nvgFillColor(vg, nvgRGBA(56, 189, 248, 255));
+      nvgFill(vg);
+      nvgBeginPath(vg);
+      nvgCircle(vg, barX + 96.0f * tBr, ry + 14.0f, 5.5f);
+      nvgFill(vg);
+    }
+    ry += rh + rgap;
+
+    // Row 4: Ánh sáng ấm
+    drawRowBg(4);
+    drawIcon(vg, IconId::Sunset, mx + 24.0f, ry + 7.0f, 14.0f, nvgRGBA(252, 211, 77, 255));
+    nvgFontFace(vg, "sans-medium");
+    nvgFontSize(vg, 11.0f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(226, 232, 240, 255));
+    nvgText(vg, mx + 44.0f, ry + 14.0f, "Ánh sáng ấm", nullptr);
+    {
+      int wm = std::clamp(ctx.settings.warmth, 0, 65);
+      float tWm = static_cast<float>(wm) / 65.0f;
+      float rRight = mx + 14.0f + rw - 10.0f;
+      char wmStr[16];
+      std::snprintf(wmStr, sizeof(wmStr), "%d%%", wm);
+      nvgFontFace(vg, "mono");
+      nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, nvgRGBA(252, 211, 77, 255));
+      nvgText(vg, rRight, ry + 14.0f, wmStr, nullptr);
+
+      float barX = rRight - 40.0f - 96.0f;
+      nvgBeginPath(vg);
+      nvgRoundedRect(vg, barX, ry + 11.5f, 96.0f, 5.0f, 2.5f);
+      nvgFillColor(vg, nvgRGBA(255, 255, 255, 38));
+      nvgFill(vg);
+      nvgBeginPath(vg);
+      nvgRoundedRect(vg, barX, ry + 11.5f, 96.0f * tWm, 5.0f, 2.5f);
+      nvgFillColor(vg, nvgRGBA(251, 191, 36, 255));
+      nvgFill(vg);
+      nvgBeginPath(vg);
+      nvgCircle(vg, barX + 96.0f * tWm, ry + 14.0f, 5.5f);
+      nvgFill(vg);
+    }
+    ry += rh + rgap;
+
+    // Row 5: Bố cục
+    drawRowBg(5);
+    drawIcon(vg, IconId::Columns2, mx + 24.0f, ry + 7.0f, 14.0f, nvgRGBA(110, 231, 183, 255));
+    nvgFontFace(vg, "sans-medium");
+    nvgFontSize(vg, 11.0f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(226, 232, 240, 255));
+    nvgText(vg, mx + 44.0f, ry + 14.0f, "Bố cục", nullptr);
+    {
+      float rRight = mx + 14.0f + rw - 10.0f;
+      char rotLabel[24];
+      std::snprintf(rotLabel, sizeof(rotLabel), "Xoay %d°", ctx.settings.rotation);
+      nvgFontFace(vg, "sans-medium");
+      nvgFontSize(vg, 10.0f);
+      float rb[4];
+      nvgTextBounds(vg, 0, 0, rotLabel, nullptr, rb);
+      float bwRot = (rb[2] - rb[0]) + 32.0f;
+      float rxRot = rRight - bwRot;
+      Gfx::drawFlushRect(vg, rxRot, ry + 4.5f, bwRot, 19.0f, 4.0f,
+                         nvgRGBA(245, 158, 11, 51), nvgRGBA(251, 191, 36, 102), 1.0f, true);
+      drawIcon(vg, IconId::RotateCw, rxRot + 8.0f, ry + 8.0f, 12.0f, nvgRGBA(253, 230, 138, 255));
+      nvgFillColor(vg, nvgRGBA(253, 230, 138, 255));
+      nvgText(vg, rxRot + 24.0f, ry + 14.0f, rotLabel, nullptr);
+
+      const char* pgLbl = ctx.settings.twoPageSpread ? "2 Trang" : "1 Trang";
+      nvgTextBounds(vg, 0, 0, pgLbl, nullptr, rb);
+      float bwPg = (rb[2] - rb[0]) + 32.0f;
+      float rxPg = rxRot - 6.0f - bwPg;
+      bool tw = ctx.settings.twoPageSpread;
+      Gfx::drawFlushRect(vg, rxPg, ry + 4.5f, bwPg, 19.0f, 4.0f,
+                         tw ? nvgRGBA(16, 185, 129, 64) : nvgRGBA(255, 255, 255, 20),
+                         tw ? nvgRGBA(52, 211, 153, 102) : nvgRGBA(0, 0, 0, 0),
+                         tw ? 1.0f : 0.0f, true);
+      drawIcon(vg, IconId::BookOpen, rxPg + 8.0f, ry + 8.0f, 12.0f,
+               tw ? nvgRGBA(167, 243, 208, 255) : nvgRGBA(203, 213, 225, 255));
+      nvgFillColor(vg, tw ? nvgRGBA(167, 243, 208, 255) : nvgRGBA(203, 213, 225, 255));
+      nvgText(vg, rxPg + 24.0f, ry + 14.0f, pgLbl, nullptr);
+    }
+  }
+
+  // TABLE OF CONTENTS & BOOKMARKS MODAL ([Y])
+  if (ctx.tocOpen) {
+    nvgBeginPath(vg);
+    nvgRect(vg, 0, 0, virtualW, virtualH);
+    nvgFillColor(vg, nvgRGBA(0, 0, 0, 158));
+    nvgFill(vg);
+
+    auto chaptersList = BookStore::getBookChapters(ctx.book);
+    int curChapIdx = 0, totChaps = 1;
+    std::string curChapTitle;
+    BookStore::getCurrentChapterInfo(ctx.book, curChapIdx, totChaps, curChapTitle);
+
+    std::vector<int> sortedBms = ctx.book.bookmarks;
+    std::sort(sortedBms.begin(), sortedBms.end());
+
+    float mw = std::min(448.0f, virtualW - 24.0f);
+    float maxH = virtualH * 0.86f;
+    float listMaxH = std::min(240.0f, maxH - 96.0f);
+    bool showBmFooter = (ctx.tocTab == TocTab::Bookmarks && !sortedBms.empty());
+    int itemCount = (ctx.tocTab == TocTab::Chapters) ? static_cast<int>(chaptersList.size())
+                                                     : static_cast<int>(sortedBms.size());
+    float itemH = (ctx.tocTab == TocTab::Chapters) ? 33.0f : 46.0f;
+    float itemGap = 6.0f;
+    float contentListH = itemCount == 0
+                             ? 112.0f
+                             : (itemCount * itemH + std::max(0, itemCount - 1) * itemGap);
+    float listH = std::min(listMaxH, contentListH);
+    float mh = 14.0f + 38.0f + listH + (showBmFooter ? 32.0f : 14.0f);
+    float mx = (virtualW - mw) * 0.5f;
+    float my = (virtualH - mh) * 0.5f;
+
+    Gfx::drawFlushRect(vg, mx, my, mw, mh, 12.0f,
+                       nvgRGBA(16, 20, 29, 245), nvgRGBA(255, 255, 255, 38), 1.0f, true);
+
+    // Tab Header
+    bool chTab = (ctx.tocTab == TocTab::Chapters);
+    char chTabLbl[48], bmTabLbl[48];
+    std::snprintf(chTabLbl, sizeof(chTabLbl), "Chương (%zu)", chaptersList.size());
+    std::snprintf(bmTabLbl, sizeof(bmTabLbl), "Đánh dấu trang (%zu)", sortedBms.size());
+
+    nvgFontFace(vg, "sans-medium");
+    nvgFontSize(vg, 11.0f);
+    float cb[4], bb[4];
+    nvgTextBounds(vg, 0, 0, chTabLbl, nullptr, cb);
+    nvgTextBounds(vg, 0, 0, bmTabLbl, nullptr, bb);
+    float cw = (cb[2] - cb[0]) + 34.0f;
+    float bw = (bb[2] - bb[0]) + 34.0f;
+
+    float tx = mx + 14.0f;
+    float ty = my + 14.0f;
+    Gfx::drawFlushRect(vg, tx, ty, cw, 28.0f, 8.0f,
+                       chTab ? nvgRGBA(16, 185, 129, 51) : nvgRGBA(0, 0, 0, 0),
+                       chTab ? nvgRGBA(52, 211, 153, 115) : nvgRGBA(0, 0, 0, 0),
+                       chTab ? 1.0f : 0.0f, true);
+    drawIcon(vg, IconId::List, tx + 10.0f, ty + 7.0f, 14.0f,
+             chTab ? nvgRGBA(167, 243, 208, 255) : nvgRGBA(148, 163, 184, 255));
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, chTab ? nvgRGBA(167, 243, 208, 255) : nvgRGBA(148, 163, 184, 255));
+    nvgText(vg, tx + 28.0f, ty + 14.0f, chTabLbl, nullptr);
+
+    float bx2 = tx + cw + 6.0f;
+    Gfx::drawFlushRect(vg, bx2, ty, bw, 28.0f, 8.0f,
+                       !chTab ? nvgRGBA(244, 63, 94, 51) : nvgRGBA(0, 0, 0, 0),
+                       !chTab ? nvgRGBA(251, 113, 133, 115) : nvgRGBA(0, 0, 0, 0),
+                       !chTab ? 1.0f : 0.0f, true);
+    drawIcon(vg, IconId::Bookmark, bx2 + 10.0f, ty + 7.0f, 14.0f,
+             !chTab ? nvgRGBA(254, 205, 211, 255) : nvgRGBA(148, 163, 184, 255));
+    nvgFillColor(vg, !chTab ? nvgRGBA(254, 205, 211, 255) : nvgRGBA(148, 163, 184, 255));
+    nvgText(vg, bx2 + 28.0f, ty + 14.0f, bmTabLbl, nullptr);
+
+    nvgFontFace(vg, "mono");
+    nvgFontSize(vg, 9.5f);
+    nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(148, 163, 184, 255));
+    nvgText(vg, mx + mw - 14.0f, ty + 14.0f, "[◀▶] Tab · [A] Tới · [B] Đóng", nullptr);
+
+    nvgBeginPath(vg);
+    nvgMoveTo(vg, mx + 14.0f, ty + 36.0f);
+    nvgLineTo(vg, mx + mw - 14.0f, ty + 36.0f);
+    nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 26));
+    nvgStrokeWidth(vg, 1.0f);
+    nvgStroke(vg);
+
+    // Scrollable list area
+    float listX = mx + 14.0f;
+    float listY = ty + 42.0f;
+    float listW = mw - 28.0f - 10.0f; // pr-2.5
+
+    float maxScroll = std::max(0.0f, contentListH - listH);
+    if (itemCount > 0) {
+      int selI = std::clamp(ctx.tocIndex, 0, itemCount - 1);
+      float itemTop = selI * (itemH + itemGap);
+      float itemBot = itemTop + itemH;
+      if (itemTop < tocScrollY_) tocScrollY_ = itemTop;
+      if (itemBot > tocScrollY_ + listH) tocScrollY_ = itemBot - listH;
+      tocScrollY_ = std::clamp(tocScrollY_, 0.0f, maxScroll);
+    } else {
+      tocScrollY_ = 0.0f;
+    }
+
+    nvgSave(vg);
+    nvgScissor(vg, listX, listY, listW, listH);
+
+    if (chTab) {
+      for (int i = 0; i < static_cast<int>(chaptersList.size()); ++i) {
+        const auto& chap = chaptersList[i];
+        float iy = listY + i * (itemH + itemGap) - tocScrollY_;
+        if (iy + itemH < listY || iy > listY + listH) continue;
+        bool selected = (i == ctx.tocIndex);
+        bool isCur = (i == curChapIdx);
+
+        NVGcolor rowFill = selected ? nvgRGBA(14, 165, 233, 56)
+                           : isCur  ? nvgRGBA(16, 185, 129, 26)
+                                    : nvgRGBA(255, 255, 255, 10);
+        NVGcolor rowRing = selected ? nvgRGBA(56, 189, 248, 140)
+                           : isCur  ? nvgRGBA(52, 211, 153, 64)
+                                    : nvgRGBA(0, 0, 0, 0);
+        Gfx::drawFlushRect(vg, listX, iy, listW, itemH, 8.0f, rowFill, rowRing,
+                           (selected || isCur) ? 1.0f : 0.0f, true);
+
+        char pgNum[16];
+        std::snprintf(pgNum, sizeof(pgNum), "%d", chap.pageIdx + 1);
+        nvgFontFace(vg, "mono");
+        nvgFontSize(vg, 10.5f);
+        nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+        nvgFillColor(vg, nvgRGBA(148, 163, 184, 255));
+        nvgText(vg, listX + listW - 10.0f, iy + itemH * 0.5f, pgNum, nullptr);
+
+        nvgFontFace(vg, "sans-medium");
+        nvgFontSize(vg, 11.0f);
+        nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+        nvgFillColor(vg, selected ? nvgRGBA(255, 255, 255, 255)
+                         : isCur  ? nvgRGBA(209, 250, 229, 255)
+                                  : nvgRGBA(203, 213, 225, 255));
+        std::string cutT = Gfx::truncateEllipsis(vg, chap.title, listW - 60.0f);
+        nvgText(vg, listX + 10.0f, iy + itemH * 0.5f, cutT.c_str(), nullptr);
+        if (isCur) {
+          float tb2[4];
+          nvgTextBounds(vg, 0, 0, cutT.c_str(), nullptr, tb2);
+          drawIcon(vg, IconId::Check, listX + 10.0f + (tb2[2] - tb2[0]) + 6.0f,
+                   iy + itemH * 0.5f - 7.0f, 14.0f, nvgRGBA(110, 231, 183, 255));
+        }
+      }
+    } else if (sortedBms.empty()) {
+      Gfx::drawFlushRect(vg, listX, listY, listW, listH, 8.0f,
+                         nvgRGBA(255, 255, 255, 10), nvgRGBA(0, 0, 0, 0), 0.0f);
+      float cxE = listX + listW * 0.5f;
+      drawIcon(vg, IconId::Bookmark, cxE - 12.0f, listY + 18.0f, 24.0f, nvgRGBA(100, 116, 139, 255));
+      nvgFontFace(vg, "sans-medium");
+      nvgFontSize(vg, 12.0f);
+      nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_TOP);
+      nvgFillColor(vg, nvgRGBA(203, 213, 225, 255));
+      nvgText(vg, cxE, listY + 50.0f, "Chưa có đánh dấu trang nào", nullptr);
+      nvgFontFace(vg, "sans");
+      nvgFontSize(vg, 10.5f);
+      nvgFillColor(vg, nvgRGBA(148, 163, 184, 255));
+      nvgText(vg, cxE, listY + 70.0f, "Khi đang đọc, bấm đồng thời [L2+R2] để đánh dấu trang hiện tại.", nullptr);
+    } else {
+      for (int i = 0; i < static_cast<int>(sortedBms.size()); ++i) {
+        int pageIdx = sortedBms[i];
+        float iy = listY + i * (itemH + itemGap) - tocScrollY_;
+        if (iy + itemH < listY || iy > listY + listH) continue;
+        bool selected = (i == ctx.tocIndex);
+
+        Gfx::drawFlushRect(vg, listX, iy, listW, itemH, 8.0f,
+                           selected ? nvgRGBA(244, 63, 94, 51) : nvgRGBA(255, 255, 255, 10),
+                           selected ? nvgRGBA(251, 113, 133, 140) : nvgRGBA(0, 0, 0, 0),
+                           selected ? 1.0f : 0.0f, true);
+
+        const BookPage* bp = (pageIdx >= 0 && pageIdx < totalP) ? &ctx.book.pages[pageIdx] : nullptr;
+        std::string chap = bp ? bp->chapter : ("Trang " + std::to_string(pageIdx + 1));
+        std::string snip;
+        if (bp && !bp->heading.empty()) snip = bp->heading;
+        else if (bp && !bp->paragraphs.empty()) snip = bp->paragraphs[0];
+        else snip = "Trang " + std::to_string(pageIdx + 1) + "/" + std::to_string(ctx.book.totalPages);
+
+        int pct = static_cast<int>(std::round((static_cast<float>(pageIdx + 1) /
+                                               std::max(1, ctx.book.totalPages)) *
+                                              100.0f));
+        char rightTxt[32];
+        std::snprintf(rightTxt, sizeof(rightTxt), "Tr.%d (%d%%)", pageIdx + 1, pct);
+
+        drawIcon(vg, IconId::BookmarkFilled, listX + 10.0f, iy + 9.0f, 12.0f, nvgRGBA(251, 113, 133, 255));
+        nvgFontFace(vg, "sans-medium");
+        nvgFontSize(vg, 11.0f);
+        nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
+        nvgFillColor(vg, nvgRGBA(255, 255, 255, 255));
+        Gfx::drawTextTruncated(vg, listX + 26.0f, iy + 8.0f, listW - 125.0f, chap);
+
+        nvgFontFace(vg, "sans");
+        nvgFontSize(vg, 10.0f);
+        nvgFillColor(vg, nvgRGBA(148, 163, 184, 255));
+        Gfx::drawTextTruncated(vg, listX + 26.0f, iy + 25.0f, listW - 125.0f, snip);
+
+        drawIcon(vg, IconId::Trash2, listX + listW - 22.0f, iy + 17.0f, 12.0f, nvgRGBA(148, 163, 184, 255));
+        nvgFontFace(vg, "mono");
+        nvgFontSize(vg, 10.0f);
+        nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+        nvgFillColor(vg, nvgRGBA(203, 213, 225, 255));
+        nvgText(vg, listX + listW - 30.0f, iy + itemH * 0.5f, rightTxt, nullptr);
+      }
+    }
+    nvgRestore(vg);
+
+    // Thin translucent scrollbar indicator
+    if (contentListH > listH + 2.0f) {
+      float trackX = mx + mw - 14.0f - 2.5f;
+      float trackY = listY + 4.0f;
+      float trackH = listH - 8.0f;
+      nvgBeginPath(vg);
+      nvgRoundedRect(vg, trackX, trackY, 2.5f, trackH, 1.25f);
+      nvgFillColor(vg, nvgRGBA(255, 255, 255, 20));
+      nvgFill(vg);
+
+      float thumbRatio = std::max(0.16f, listH / contentListH);
+      float thumbH = trackH * thumbRatio;
+      float thumbY = trackY + (maxScroll > 0.0f ? (tocScrollY_ / maxScroll) * (trackH - thumbH) : 0.0f);
+      nvgBeginPath(vg);
+      nvgRoundedRect(vg, trackX, thumbY, 2.5f, thumbH, 1.25f);
+      nvgFillColor(vg, nvgRGBA(255, 255, 255, 89));
+      nvgFill(vg);
+    }
+
+    if (showBmFooter) {
+      nvgBeginPath(vg);
+      nvgMoveTo(vg, mx + 14.0f, my + mh - 28.0f);
+      nvgLineTo(vg, mx + mw - 14.0f, my + mh - 28.0f);
+      nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 26));
+      nvgStrokeWidth(vg, 1.0f);
+      nvgStroke(vg);
+
+      nvgFontFace(vg, "mono");
+      nvgFontSize(vg, 9.5f);
+      nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, nvgRGBA(148, 163, 184, 255));
+      nvgText(vg, mx + mw - 14.0f, my + mh - 14.0f, "[X] Xóa đánh dấu đang chọn", nullptr);
+    }
+  }
+
+  // OSD TOAST (top-12 centered in rotated virtual viewport)
+  if (!ctx.toastText.empty()) {
+    nvgFontFace(vg, "mono");
+    nvgFontSize(vg, 11.0f);
+    float tb[4];
+    nvgTextBounds(vg, 0, 0, ctx.toastText.c_str(), nullptr, tb);
+    float tw = (tb[2] - tb[0]) + 28.0f;
+    float th = 26.0f;
+    float tx = (virtualW - tw) * 0.5f;
+    float ty = 48.0f;
+    Gfx::drawFlushRect(vg, tx, ty, tw, th, 8.0f,
+                       nvgRGBA(2, 6, 23, 178), nvgRGBA(56, 189, 248, 89), 1.0f, true);
+    nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, nvgRGBA(224, 242, 254, 255));
+    nvgText(vg, tx + tw * 0.5f, ty + th * 0.5f, ctx.toastText.c_str(), nullptr);
+  }
+
+  // IN-APP BRIGHTNESS DIMMING OVERLAY
+  int brightness = std::clamp(ctx.settings.brightness, 20, 100);
+  if (brightness < 100) {
+    float dimAlpha = ((100 - brightness) / 100.0f) * 0.82f;
+    nvgBeginPath(vg);
+    nvgRect(vg, 0, 0, virtualW, virtualH);
+    nvgFillColor(vg, nvgRGBA(0, 0, 0, static_cast<uint8_t>(std::round(dimAlpha * 255.0f))));
+    nvgFill(vg);
+  }
+
+  // BLUE LIGHT / WARMTH MULTIPLY FILTER
+  if (ctx.settings.warmth > 0) {
+    float wAlpha = ctx.settings.warmth * 0.0042f;
+    nvgSave(vg);
+    nvgGlobalCompositeBlendFunc(vg, NVG_DST_COLOR, NVG_ONE_MINUS_SRC_ALPHA);
+    nvgBeginPath(vg);
+    nvgRect(vg, 0, 0, virtualW, virtualH);
+    nvgFillColor(vg, nvgRGBA(255, 148, 38, static_cast<uint8_t>(std::round(wAlpha * 255.0f))));
+    nvgFill(vg);
+    nvgRestore(vg);
+  }
+
+  nvgRestore(vg);
+  nvgEndFrame(vg);
+}
+
+} // namespace cozy

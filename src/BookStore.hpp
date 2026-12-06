@@ -1,0 +1,138 @@
+#pragma once
+
+#include "Types.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace cozy {
+
+struct DecodedImage {
+  std::string key;
+  int width = 0;
+  int height = 0;
+  std::vector<uint8_t> rgba;
+  bool ok = false;
+};
+
+struct PersistedStateBundle {
+  AppSettings settings;
+  std::string activeFolder = "all";
+  LibraryViewMode viewMode = LibraryViewMode::CoverFlow;
+  int selectedIndex = 0;
+  std::string activeBookId;
+  float sphereTilt = 0.0f;
+  bool showReaderHud = false;
+  bool hasSaved = false;
+};
+
+class BookStore {
+public:
+  BookStore() = default;
+  ~BookStore();
+
+  void init(const std::string& portDir, const std::string& booksDir);
+  void shutdown();
+
+  // Scans / loads cache.json + progress.json
+  PersistedStateBundle loadInitial(std::vector<BookItem>& outBooks,
+                                   std::vector<FolderTab>& outFolders,
+                                   bool& outFirstScan);
+
+  void rescan(std::vector<BookItem>& ioBooks,
+              std::vector<FolderTab>& outFolders,
+              int& outFolderCount);
+
+  void saveState(const PersistedStateBundle& bundle,
+                 const std::vector<BookItem>& books);
+
+  // Lazy load EPUB/TXT/CBZ pages when opening a book
+  bool loadBookPages(BookItem& book);
+
+  // Request async image/PDF page decode (results arrive via pollReadyImages)
+  void requestPdfMetaScan(const std::vector<BookItem>& books);
+  void requestImageDecode(const std::string& key, int targetWidth = 1040);
+  void closeBookResources(const std::string& bookId);
+
+  // Returns decoded RGBA images ready for GPU upload; also optional PDF metadata updates
+  struct PdfMetaUpdate {
+    std::string bookId;
+    int totalPages = 1;
+    std::string title;
+    std::string author;
+    std::string coverImagePath;
+    PdfMetaDetails pdfMeta;
+    std::vector<PdfOutlineItem> pdfChapters;
+  };
+  void pollWorkerResults(std::vector<DecodedImage>& outImages,
+                         std::vector<PdfMetaUpdate>& outPdfUpdates);
+
+  static BatteryInfo readBatterySysfs();
+
+  // Book stats helpers matching web bookStats.ts
+  static std::vector<BookChapterEntry> getBookChapters(const BookItem& book);
+  static void getCurrentChapterInfo(const BookItem& book,
+                                    int& outChapterIdx,
+                                    int& outTotalChapters,
+                                    std::string& outTitle);
+  static void getBookTextStats(const BookItem& book,
+                               int64_t& outChars,
+                               int64_t& outWords);
+  static std::string formatFileSizeVi(int64_t bytes);
+  static std::string formatReadingTimeVi(int64_t seconds);
+  static std::string estimateRemainingTimeVi(const BookItem& book);
+  static void splitFileLocation(const std::string& filePath,
+                                std::string& outFileName,
+                                std::string& outDir);
+  static std::vector<FolderTab> buildFolderTabs(const std::vector<BookItem>& books,
+                                                int& outFolderCount);
+
+  const std::string& booksDir() const { return booksDir_; }
+  const std::string& portDir() const { return portDir_; }
+
+private:
+  struct WorkerJob {
+    enum class Kind { ThumbFile, CbzPage, PdfPage, PdfMeta };
+    Kind kind = Kind::ThumbFile;
+    std::string key;
+    std::string bookId;
+    std::string filePath;
+    int pageIdx = 0;
+    int targetWidth = 1040;
+  };
+
+  void workerLoop();
+  std::vector<BookItem> scanBooksDirectory(const std::vector<BookItem>& prevCache);
+  void writeThumbFile(const std::string& bookId, const uint8_t* data, size_t len, std::string& outPath);
+
+  std::string portDir_;
+  std::string booksDir_;
+  std::string dataDir_;
+  std::string thumbsDir_;
+  std::string cacheFile_;
+  std::string settingsFile_;
+  std::string progressFile_;
+  std::string backupProgressFile_;
+
+  std::mutex indexMtx_;
+  std::unordered_map<std::string, std::string> bookPathById_;
+  std::unordered_map<std::string, std::vector<std::string>> cbzEntriesById_;
+
+  std::mutex jobMtx_;
+  std::condition_variable jobCv_;
+  std::deque<WorkerJob> jobQueue_;
+  std::atomic<bool> stopWorker_{false};
+  std::thread workerThread_;
+
+  std::mutex outMtx_;
+  std::vector<DecodedImage> readyImages_;
+  std::vector<PdfMetaUpdate> readyPdfUpdates_;
+};
+
+} // namespace cozy
