@@ -72,7 +72,7 @@ jobs:
           git clone --depth=1 https://github.com/memononen/nanovg.git third_party/nanovg
 
           curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o third_party/stb/stb_image.h
-          curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image_resize2.h -o third_party/stb/stb_image_resize2.h
+          curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/deprecated/stb_image_resize2.h -o third_party/stb/stb_image_resize2.h
           curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h -o third_party/stb/stb_image_write.h
 
           curl -fsSL https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip -o /tmp/miniz.zip
@@ -93,55 +93,58 @@ jobs:
 
       - name: Fetch Vietnamese-complete static TTF fonts (OFL)
         run: |
-          mkdir -p assets/fonts /tmp/gfonts
-          git clone --depth=1 --filter=blob:none --sparse https://github.com/google/fonts.git /tmp/gfonts
-          git -C /tmp/gfonts sparse-checkout set \
-            ofl/plusjakartasans \
-            ofl/fraunces \
-            ofl/literata \
-            ofl/jetbrainsmono
-
+          mkdir -p assets/fonts
           python3 - <<'PY'
-          import os, glob, shutil, sys
+          import os, re, sys, urllib.request
 
-          root = "/tmp/gfonts/ofl"
-          out = "assets/fonts"
+          css_url = (
+            "https://fonts.googleapis.com/css2?"
+            "family=Fraunces:opsz,wght@9..144,600;9..144,700&"
+            "family=JetBrains+Mono:wght@400;600&"
+            "family=Literata:ital,opsz,wght@0,7..72,400;1,7..72,400&"
+            "family=Plus+Jakarta+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap"
+          )
+          req = urllib.request.Request(
+            css_url,
+            headers={"User-Agent": "Mozilla/5.0 (Unknown; Linux x86_64) AppleWebKit/534.34"}
+          )
+          css = urllib.request.urlopen(req, timeout=30).read().decode("utf-8")
 
-          def pick_font(family_dir, patterns, out_name):
-            files = sorted(glob.glob(os.path.join(root, family_dir, "**", "*.ttf"), recursive=True))
-            # Prefer static/ folder files over variable [wght].ttf
-            static_files = [f for f in files if "/static/" in f or ("[" not in os.path.basename(f))]
-            for pool in (static_files, files):
-              if not pool:
-                continue
-              for pat in patterns:
-                matches = [f for f in pool if pat in os.path.basename(f)]
-                if matches:
-                  # Shortest filename usually picks standard optical size cleanly
-                  matches.sort(key=lambda p: (len(os.path.basename(p)), os.path.basename(p)))
-                  shutil.copy2(matches[0], os.path.join(out, out_name))
-                  print(f"{out_name} <- {os.path.relpath(matches[0], root)}")
-                  return
-            print(f"ERROR: Could not find font for {out_name} in {family_dir}", file=sys.stderr)
+          target_map = {
+            ("Plus Jakarta Sans", "normal", "400"): "PlusJakartaSans-Regular.ttf",
+            ("Plus Jakarta Sans", "normal", "500"): "PlusJakartaSans-Medium.ttf",
+            ("Plus Jakarta Sans", "normal", "600"): "PlusJakartaSans-SemiBold.ttf",
+            ("Plus Jakarta Sans", "normal", "700"): "PlusJakartaSans-Bold.ttf",
+            ("Plus Jakarta Sans", "italic", "400"): "PlusJakartaSans-Italic.ttf",
+            ("Fraunces", "normal", "600"): "Fraunces-SemiBold.ttf",
+            ("Fraunces", "normal", "700"): "Fraunces-Bold.ttf",
+            ("Literata", "normal", "400"): "Literata-Regular.ttf",
+            ("Literata", "italic", "400"): "Literata-Italic.ttf",
+            ("JetBrains Mono", "normal", "400"): "JetBrainsMono-Regular.ttf",
+            ("JetBrains Mono", "normal", "600"): "JetBrainsMono-SemiBold.ttf",
+          }
+
+          downloaded = set()
+          for block in re.findall(r"@font-face\s*\{([^}]+)\}", css):
+            fam = re.search(r"font-family:\s*'([^']+)'", block).group(1)
+            sty = re.search(r"font-style:\s*([^;]+)", block).group(1).strip()
+            wgt = re.search(r"font-weight:\s*([^;]+)", block).group(1).strip()
+            src = re.search(r"url\((https://[^)]+\.ttf)\)", block).group(1)
+            out_name = target_map.get((fam, sty, wgt))
+            if out_name:
+              out_path = os.path.join("assets/fonts", out_name)
+              data = urllib.request.urlopen(src, timeout=30).read()
+              with open(out_path, "wb") as f:
+                f.write(data)
+              downloaded.add(out_name)
+              print(f"{out_name} <- {len(data)//1024} KB")
+
+          missing = set(target_map.values()) - downloaded
+          if missing:
+            print(f"ERROR: Missing fonts: {sorted(missing)}", file=sys.stderr)
             sys.exit(1)
-
-          pick_font("plusjakartasans", ["-Regular.ttf", "PlusJakartaSans["], "PlusJakartaSans-Regular.ttf")
-          pick_font("plusjakartasans", ["-Medium.ttf", "-Regular.ttf", "PlusJakartaSans["], "PlusJakartaSans-Medium.ttf")
-          pick_font("plusjakartasans", ["-SemiBold.ttf", "-Bold.ttf", "PlusJakartaSans["], "PlusJakartaSans-SemiBold.ttf")
-          pick_font("plusjakartasans", ["-Bold.ttf", "-SemiBold.ttf", "PlusJakartaSans["], "PlusJakartaSans-Bold.ttf")
-          pick_font("plusjakartasans", ["-Italic.ttf", "PlusJakartaSans-Italic["], "PlusJakartaSans-Italic.ttf")
-
-          pick_font("fraunces", ["72pt-SemiBold.ttf", "144pt-SemiBold.ttf", "-SemiBold.ttf", "Fraunces["], "Fraunces-SemiBold.ttf")
-          pick_font("fraunces", ["72pt-Bold.ttf", "144pt-Bold.ttf", "-Bold.ttf", "Fraunces["], "Fraunces-Bold.ttf")
-
-          pick_font("literata", ["18pt-Regular.ttf", "24pt-Regular.ttf", "-Regular.ttf", "Literata["], "Literata-Regular.ttf")
-          pick_font("literata", ["18pt-Italic.ttf", "24pt-Italic.ttf", "-Italic.ttf", "Literata-Italic["], "Literata-Italic.ttf")
-
-          pick_font("jetbrainsmono", ["-Regular.ttf", "JetBrainsMono["], "JetBrainsMono-Regular.ttf")
-          pick_font("jetbrainsmono", ["-SemiBold.ttf", "-Bold.ttf", "JetBrainsMono["], "JetBrainsMono-SemiBold.ttf")
           PY
 
-          rm -rf /tmp/gfonts
           ls -lh assets/fonts/
           for f in \
             PlusJakartaSans-Regular.ttf PlusJakartaSans-Medium.ttf \
