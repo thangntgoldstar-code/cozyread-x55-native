@@ -39,6 +39,7 @@ target_include_directories(cozyread PRIVATE
 
 target_compile_definitions(cozyread PRIVATE
   _GNU_SOURCE
+  MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 )
 
 # Link MuPDF static archives + SDL2 + GLESv2 + EGL
@@ -55,5 +56,5 @@ target_link_libraries(cozyread PRIVATE
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(cozyread PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
-  target_link_options(cozyread PRIVATE -static-libstdc++ -static-libgcc)
+  target_link_options(cozyread PRIVATE -static-libstdc++ -static-libgcc -Wl,--as-needed)
 endif()
