@@ -42,7 +42,7 @@ jobs:
             third_party/mupdf/include
             third_party/mupdf/build/release/libmupdf.a
             third_party/mupdf/build/release/libmupdf-third.a
-          key: mupdf-1.24.10-arm64-ubuntu2204-v1
+          key: mupdf-1.24.10-arm64-ubuntu2204-v2
 
       - name: Build MuPDF 1.24.10 static (if not cached)
         if: steps.cache-mupdf.outputs.cache-hit != 'true'
@@ -56,7 +56,8 @@ jobs:
             HAVE_X11=no \
             HAVE_GLUT=no \
             HAVE_CURL=no \
-            CFLAGS="-fPIC -O2" \
+            HAVE_LIBCRYPTO=no \
+            XCFLAGS="-fPIC -O2" \
             libs
           mkdir -p third_party/mupdf/build/release
           cp -r third_party/mupdf-src/include third_party/mupdf/include
@@ -77,6 +78,9 @@ jobs:
           curl -fsSL https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip -o /tmp/miniz.zip
           unzip -o -q /tmp/miniz.zip -d third_party/miniz
           rm -f /tmp/miniz.zip
+          if [ ! -f third_party/miniz/miniz.c ]; then
+            find third_party/miniz -maxdepth 3 \( -name 'miniz.c' -o -name 'miniz.h' \) -exec cp -f {} third_party/miniz/ \;
+          fi
 
           curl -fsSL https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp -o third_party/json/include/nlohmann/json.hpp
 
@@ -107,15 +111,17 @@ jobs:
             files = sorted(glob.glob(os.path.join(root, family_dir, "**", "*.ttf"), recursive=True))
             # Prefer static/ folder files over variable [wght].ttf
             static_files = [f for f in files if "/static/" in f or ("[" not in os.path.basename(f))]
-            pool = static_files if static_files else files
-            for pat in patterns:
-              matches = [f for f in pool if pat in os.path.basename(f)]
-              if matches:
-                # Shortest filename usually picks standard optical size cleanly
-                matches.sort(key=lambda p: (len(os.path.basename(p)), os.path.basename(p)))
-                shutil.copy2(matches[0], os.path.join(out, out_name))
-                print(f"{out_name} <- {os.path.relpath(matches[0], root)}")
-                return
+            for pool in (static_files, files):
+              if not pool:
+                continue
+              for pat in patterns:
+                matches = [f for f in pool if pat in os.path.basename(f)]
+                if matches:
+                  # Shortest filename usually picks standard optical size cleanly
+                  matches.sort(key=lambda p: (len(os.path.basename(p)), os.path.basename(p)))
+                  shutil.copy2(matches[0], os.path.join(out, out_name))
+                  print(f"{out_name} <- {os.path.relpath(matches[0], root)}")
+                  return
             print(f"ERROR: Could not find font for {out_name} in {family_dir}", file=sys.stderr)
             sys.exit(1)
 
