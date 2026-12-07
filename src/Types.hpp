@@ -214,6 +214,8 @@ struct AppSettings {
   float lineHeight = 1.65f;
   int brightness = 100;
   int warmth = 12;
+  int uiBrightness = 100; // 60..160 (%)
+  int uiTone = 0;         // -50..+50 (cool <-> neutral <-> warm)
   bool twoPageSpread = true;
   int rotation = 0; // 0, 90, 180, 270
   bool fontSerif = true;

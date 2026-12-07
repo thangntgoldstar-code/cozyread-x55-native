@@ -287,20 +287,26 @@ std::string extractXmlTagText(const std::string& xml, const std::string& tagName
 
 std::string getAttrValue(const std::string& attrs, const std::string& attrName) {
   std::string low = toLowerAscii(attrs);
-  std::string pat = toLowerAscii(attrName) + "=";
-  size_t pos = low.find(pat);
-  while (pos != std::string::npos) {
-    if (pos == 0 || std::isspace(static_cast<unsigned char>(low[pos - 1]))) {
-      size_t qPos = pos + pat.size();
-      if (qPos < attrs.size() && (attrs[qPos] == '"' || attrs[qPos] == '\'')) {
-        char quote = attrs[qPos];
-        size_t endQ = attrs.find(quote, qPos + 1);
-        if (endQ != std::string::npos) {
-          return attrs.substr(qPos + 1, endQ - qPos - 1);
+  std::string nameLow = toLowerAscii(attrName);
+  size_t pos = 0;
+  while ((pos = low.find(nameLow, pos)) != std::string::npos) {
+    bool validStart = (pos == 0 || std::isspace(static_cast<unsigned char>(low[pos - 1])));
+    if (validStart) {
+      size_t cur = pos + nameLow.size();
+      while (cur < attrs.size() && std::isspace(static_cast<unsigned char>(attrs[cur]))) ++cur;
+      if (cur < attrs.size() && attrs[cur] == '=') {
+        ++cur;
+        while (cur < attrs.size() && std::isspace(static_cast<unsigned char>(attrs[cur]))) ++cur;
+        if (cur < attrs.size() && (attrs[cur] == '"' || attrs[cur] == '\'')) {
+          char quote = attrs[cur];
+          size_t endQ = attrs.find(quote, cur + 1);
+          if (endQ != std::string::npos) {
+            return decodeHtmlEntities(attrs.substr(cur + 1, endQ - cur - 1));
+          }
         }
       }
     }
-    pos = low.find(pat, pos + 1);
+    pos += 1;
   }
   return {};
 }
@@ -321,13 +327,42 @@ std::string urlDecode(const std::string& s) {
   return out;
 }
 
+std::string normalizeZipKey(std::string p) {
+  for (char& c : p) {
+    if (c == '\\') c = '/';
+  }
+  std::string collapsed;
+  collapsed.reserve(p.size());
+  for (char c : p) {
+    if (c == '/' && !collapsed.empty() && collapsed.back() == '/') continue;
+    collapsed.push_back(c);
+  }
+  while (collapsed.rfind("./", 0) == 0) collapsed.erase(0, 2);
+  while (!collapsed.empty() && collapsed[0] == '/') collapsed.erase(collapsed.begin());
+  return toLowerAscii(collapsed);
+}
+
 std::string resolveZipPosixPath(const std::string& baseDir, const std::string& href) {
   std::string clean = href;
+  for (char& c : clean) {
+    if (c == '\\') c = '/';
+  }
   size_t hashPos = clean.find('#');
   if (hashPos != std::string::npos) clean = clean.substr(0, hashPos);
-  clean = urlDecode(collapseWhitespace(clean));
-  fs::path p = (baseDir.empty() || baseDir == ".") ? fs::path(clean) : (fs::path(baseDir) / clean);
+  size_t qPos = clean.find('?');
+  if (qPos != std::string::npos) clean = clean.substr(0, qPos);
+  size_t s0 = clean.find_first_not_of(" \t\r\n");
+  if (s0 == std::string::npos) return {};
+  size_t s1 = clean.find_last_not_of(" \t\r\n");
+  clean = urlDecode(clean.substr(s0, s1 - s0 + 1));
+
+  std::string baseClean = baseDir;
+  for (char& c : baseClean) {
+    if (c == '\\') c = '/';
+  }
+  fs::path p = (baseClean.empty() || baseClean == ".") ? fs::path(clean) : (fs::path(baseClean) / clean);
   std::string norm = p.lexically_normal().generic_string();
+  while (norm.rfind("./", 0) == 0) norm.erase(0, 2);
   while (!norm.empty() && norm[0] == '/') norm.erase(norm.begin());
   return norm;
 }
@@ -524,37 +559,134 @@ EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
   mz_uint numFiles = mz_zip_reader_get_num_files(&zip);
   std::vector<std::string> entryNames(numFiles);
   std::unordered_map<std::string, mz_uint> lowerMap;
+  std::unordered_map<std::string, mz_uint> baseNameMap;
   for (mz_uint i = 0; i < numFiles; ++i) {
     char fname[512];
     mz_zip_reader_get_filename(&zip, i, fname, sizeof(fname));
     entryNames[i] = fname;
-    lowerMap[toLowerAscii(fname)] = i;
+    std::string k1 = normalizeZipKey(fname);
+    std::string k2 = normalizeZipKey(urlDecode(fname));
+    if (!k1.empty() && lowerMap.find(k1) == lowerMap.end()) lowerMap[k1] = i;
+    if (!k2.empty() && lowerMap.find(k2) == lowerMap.end()) lowerMap[k2] = i;
+    if (k1.rfind("__macosx/", 0) != 0) {
+      std::string bn = toLowerAscii(fs::path(k2).filename().string());
+      if (!bn.empty() && bn.rfind("._", 0) != 0 && baseNameMap.find(bn) == baseNameMap.end()) {
+        baseNameMap[bn] = i;
+      }
+    }
   }
 
-  auto findEntry = [&](const std::string& path, std::string& outStr) -> bool {
-    std::string key = toLowerAscii(path);
-    while (!key.empty() && key[0] == '/') key.erase(key.begin());
-    auto it = lowerMap.find(key);
-    if (it == lowerMap.end()) return false;
+  auto extractByIndex = [&](mz_uint idx, std::vector<uint8_t>& outBytes) -> bool {
     size_t sz = 0;
-    void* ptr = mz_zip_reader_extract_to_heap(&zip, it->second, &sz, 0);
+    void* ptr = mz_zip_reader_extract_to_heap(&zip, idx, &sz, 0);
+    if (!ptr) return false;
+    outBytes.assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
+    mz_free(ptr);
+    return !outBytes.empty();
+  };
+
+  auto locateEntryIndex = [&](const std::string& path, bool allowBaseFallback = false) -> int {
+    std::string k1 = normalizeZipKey(path);
+    auto it = lowerMap.find(k1);
+    if (it != lowerMap.end()) return static_cast<int>(it->second);
+    std::string k2 = normalizeZipKey(urlDecode(path));
+    it = lowerMap.find(k2);
+    if (it != lowerMap.end()) return static_cast<int>(it->second);
+    if (allowBaseFallback) {
+      std::string bn = toLowerAscii(fs::path(k2).filename().string());
+      auto bit = baseNameMap.find(bn);
+      if (bit != baseNameMap.end()) return static_cast<int>(bit->second);
+    }
+    return -1;
+  };
+
+  auto findEntry = [&](const std::string& path, std::string& outStr) -> bool {
+    int idx = locateEntryIndex(path, false);
+    if (idx < 0) return false;
+    size_t sz = 0;
+    void* ptr = mz_zip_reader_extract_to_heap(&zip, static_cast<mz_uint>(idx), &sz, 0);
     if (!ptr) return false;
     outStr.assign(static_cast<const char*>(ptr), sz);
     mz_free(ptr);
     return true;
   };
 
-  auto findEntryBytes = [&](const std::string& path, std::vector<uint8_t>& outBytes) -> bool {
-    std::string key = toLowerAscii(path);
-    while (!key.empty() && key[0] == '/') key.erase(key.begin());
-    auto it = lowerMap.find(key);
-    if (it == lowerMap.end()) return false;
-    size_t sz = 0;
-    void* ptr = mz_zip_reader_extract_to_heap(&zip, it->second, &sz, 0);
-    if (!ptr) return false;
-    outBytes.assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
-    mz_free(ptr);
-    return true;
+  auto findEntryBytes = [&](const std::string& path, std::vector<uint8_t>& outBytes, bool allowBase = false) -> bool {
+    int idx = locateEntryIndex(path, allowBase);
+    if (idx < 0) return false;
+    return extractByIndex(static_cast<mz_uint>(idx), outBytes);
+  };
+
+  auto isLikelyValidImageBytes = [&](const std::vector<uint8_t>& bytes) -> bool {
+    if (bytes.size() < 32) return false;
+    int iw = 0, ih = 0, icomp = 0;
+    if (stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &iw, &ih, &icomp) &&
+        iw > 0 && ih > 0) {
+      return true;
+    }
+    if (bytes.size() >= 12 &&
+        std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+        std::memcmp(bytes.data() + 8, "WEBP", 4) == 0) {
+      return true;
+    }
+    return false;
+  };
+
+  auto extractFirstImageRefFromMarkup = [&](const std::string& markup) -> std::string {
+    std::string low = toLowerAscii(markup);
+    size_t pos = 0;
+    while ((pos = low.find('<', pos)) != std::string::npos) {
+      if (pos + 1 >= low.size()) break;
+      if (low[pos + 1] == '/' || low[pos + 1] == '!' || low[pos + 1] == '?') {
+        pos += 2;
+        continue;
+      }
+      size_t gt = markup.find('>', pos + 1);
+      if (gt == std::string::npos) break;
+      size_t nameEnd = pos + 1;
+      while (nameEnd < gt && !std::isspace(static_cast<unsigned char>(low[nameEnd])) &&
+             low[nameEnd] != '/') {
+        ++nameEnd;
+      }
+      std::string tag = low.substr(pos + 1, nameEnd - (pos + 1));
+      size_t colon = tag.find(':');
+      if (colon != std::string::npos) tag = tag.substr(colon + 1);
+      std::string attrs = (nameEnd < gt) ? markup.substr(nameEnd, gt - nameEnd) : std::string();
+      if (tag == "img") {
+        std::string src = getAttrValue(attrs, "src");
+        if (!src.empty()) return src;
+      } else if (tag == "image") {
+        std::string href = getAttrValue(attrs, "xlink:href");
+        if (href.empty()) href = getAttrValue(attrs, "href");
+        if (!href.empty()) return href;
+      }
+      pos = gt + 1;
+    }
+    return {};
+  };
+
+  std::function<bool(const std::string&, std::vector<uint8_t>&, int)> tryExtractCoverImage =
+      [&](const std::string& resolvedPath, std::vector<uint8_t>& outBytes, int depth) -> bool {
+    if (resolvedPath.empty() || depth > 2) return false;
+    std::vector<uint8_t> raw;
+    if (!findEntryBytes(resolvedPath, raw, depth == 0)) return false;
+    if (isLikelyValidImageBytes(raw)) {
+      outBytes = std::move(raw);
+      return true;
+    }
+    std::string ext = toLowerAscii(fs::path(resolvedPath).extension().string());
+    if (depth < 2 && (ext == ".xhtml" || ext == ".html" || ext == ".htm" || ext == ".svg" || ext == ".xml")) {
+      std::string markup(reinterpret_cast<const char*>(raw.data()), raw.size());
+      std::string imgHref = extractFirstImageRefFromMarkup(markup);
+      if (!imgHref.empty()) {
+        std::string htmlDir = fs::path(resolvedPath).parent_path().generic_string();
+        std::string nextTarget = resolveZipPosixPath(htmlDir, imgHref);
+        if (tryExtractCoverImage(nextTarget, outBytes, depth + 1)) {
+          return true;
+        }
+      }
+    }
+    return false;
   };
 
   std::string opfPath;
@@ -577,84 +709,172 @@ EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
     if (findEntry(opfPath, opfXml)) {
       std::string opfDir = fs::path(opfPath).parent_path().generic_string();
       std::string t = extractXmlTagText(opfXml, "dc:title");
+      if (t.empty()) t = extractXmlTagText(opfXml, "title");
       if (!t.empty()) res.title = t;
       std::string a = extractXmlTagText(opfXml, "dc:creator");
+      if (a.empty()) a = extractXmlTagText(opfXml, "creator");
       if (!a.empty()) res.author = a;
       std::string d = extractXmlTagText(opfXml, "dc:description");
+      if (d.empty()) d = extractXmlTagText(opfXml, "description");
       if (!d.empty()) res.synopsis = d.substr(0, 360);
 
       struct ManifestItem {
+        std::string id;
         std::string href;
         std::string properties;
         std::string mediaType;
       };
-      std::unordered_map<std::string, ManifestItem> manifest;
+      std::vector<ManifestItem> manifestList;
+      std::unordered_map<std::string, size_t> manifestById;
+      std::unordered_map<std::string, size_t> manifestByIdLow;
+      std::vector<std::string> metaCoverContents;
+      std::vector<std::string> metaCoverProps;
+      std::vector<std::string> guideCoverHrefs;
 
       std::string opfLow = toLowerAscii(opfXml);
       size_t pos = 0;
-      while ((pos = opfLow.find("<item", pos)) != std::string::npos) {
-        if (pos + 5 < opfLow.size() && !std::isspace(static_cast<unsigned char>(opfLow[pos + 5]))) {
-          pos += 5;
+      while ((pos = opfLow.find('<', pos)) != std::string::npos) {
+        if (pos + 1 >= opfLow.size()) break;
+        if (opfLow[pos + 1] == '/' || opfLow[pos + 1] == '!' || opfLow[pos + 1] == '?') {
+          pos += 2;
           continue;
         }
-        size_t gt = opfXml.find('>', pos);
+        size_t gt = opfXml.find('>', pos + 1);
         if (gt == std::string::npos) break;
-        std::string attrs = opfXml.substr(pos + 5, gt - (pos + 5));
-        std::string id = getAttrValue(attrs, "id");
-        std::string href = getAttrValue(attrs, "href");
-        if (!id.empty() && !href.empty()) {
-          manifest[id] = {href, getAttrValue(attrs, "properties"), getAttrValue(attrs, "media-type")};
+        size_t nameEnd = pos + 1;
+        while (nameEnd < gt && !std::isspace(static_cast<unsigned char>(opfLow[nameEnd])) &&
+               opfLow[nameEnd] != '/') {
+          ++nameEnd;
         }
-        pos = gt + 1;
-      }
+        std::string tag = opfLow.substr(pos + 1, nameEnd - (pos + 1));
+        size_t colon = tag.find(':');
+        if (colon != std::string::npos) tag = tag.substr(colon + 1);
+        std::string attrs = (nameEnd < gt) ? opfXml.substr(nameEnd, gt - nameEnd) : std::string();
 
-      std::string coverHref;
-      for (const auto& kv : manifest) {
-        if (toLowerAscii(kv.second.properties).find("cover-image") != std::string::npos) {
-          coverHref = kv.second.href;
-          break;
-        }
-      }
-      if (coverHref.empty()) {
-        size_t mpos = 0;
-        while ((mpos = opfLow.find("<meta", mpos)) != std::string::npos) {
-          size_t gt = opfXml.find('>', mpos);
-          if (gt == std::string::npos) break;
-          std::string attrs = opfXml.substr(mpos + 5, gt - (mpos + 5));
-          if (toLowerAscii(getAttrValue(attrs, "name")) == "cover") {
+        if (tag == "item") {
+          std::string id = getAttrValue(attrs, "id");
+          std::string href = getAttrValue(attrs, "href");
+          if (!href.empty()) {
+            size_t mIdx = manifestList.size();
+            manifestList.push_back({id, href, getAttrValue(attrs, "properties"), getAttrValue(attrs, "media-type")});
+            if (!id.empty()) {
+              manifestById[id] = mIdx;
+              manifestByIdLow[toLowerAscii(id)] = mIdx;
+            }
+          }
+        } else if (tag == "meta") {
+          std::string mName = toLowerAscii(getAttrValue(attrs, "name"));
+          std::string mProp = toLowerAscii(getAttrValue(attrs, "property"));
+          if (mName == "cover") {
             std::string cid = getAttrValue(attrs, "content");
-            auto it = manifest.find(cid);
-            if (it != manifest.end()) coverHref = it->second.href;
-            break;
+            if (!cid.empty()) metaCoverContents.push_back(cid);
+          } else if (mProp.find("cover-image") != std::string::npos) {
+            std::string cid = getAttrValue(attrs, "content");
+            if (!cid.empty()) metaCoverProps.push_back(cid);
+            if (gt > pos && opfXml[gt - 1] != '/') {
+              size_t closeMeta = opfLow.find("</", gt + 1);
+              if (closeMeta != std::string::npos && closeMeta - gt < 260) {
+                std::string inner = collapseWhitespace(decodeHtmlEntities(opfXml.substr(gt + 1, closeMeta - (gt + 1))));
+                if (!inner.empty()) metaCoverProps.push_back(inner);
+              }
+            }
           }
-          mpos = gt + 1;
-        }
-      }
-      if (coverHref.empty()) {
-        for (const auto& kv : manifest) {
-          if (toLowerAscii(kv.second.mediaType).rfind("image/", 0) == 0 &&
-              (toLowerAscii(kv.first).find("cover") != std::string::npos ||
-               toLowerAscii(kv.second.href).find("cover") != std::string::npos)) {
-            coverHref = kv.second.href;
-            break;
+        } else if (tag == "reference") {
+          std::string rType = toLowerAscii(getAttrValue(attrs, "type"));
+          std::string rHref = getAttrValue(attrs, "href");
+          if (!rHref.empty() &&
+              (rType.find("cover") != std::string::npos || rType == "title-page")) {
+            guideCoverHrefs.push_back(rHref);
           }
-        }
-      }
-      if (!coverHref.empty()) {
-        findEntryBytes(resolveZipPosixPath(opfDir, coverHref), res.coverBytes);
-      }
-
-      pos = 0;
-      while ((pos = opfLow.find("<itemref", pos)) != std::string::npos) {
-        size_t gt = opfXml.find('>', pos);
-        if (gt == std::string::npos) break;
-        std::string attrs = opfXml.substr(pos + 8, gt - (pos + 8));
-        std::string idref = getAttrValue(attrs, "idref");
-        auto it = manifest.find(idref);
-        if (it != manifest.end()) {
-          spineHrefs.push_back(resolveZipPosixPath(opfDir, it->second.href));
+        } else if (tag == "itemref") {
+          std::string idref = getAttrValue(attrs, "idref");
+          if (!idref.empty()) {
+            auto itExact = manifestById.find(idref);
+            auto itLow = manifestByIdLow.find(toLowerAscii(idref));
+            size_t foundIdx = (itExact != manifestById.end()) ? itExact->second
+                              : (itLow != manifestByIdLow.end() ? itLow->second : SIZE_MAX);
+            if (foundIdx != SIZE_MAX) {
+              spineHrefs.push_back(resolveZipPosixPath(opfDir, manifestList[foundIdx].href));
+            }
+          }
         }
         pos = gt + 1;
+      }
+
+      // Tier 4a: EPUB 3 properties="cover-image"
+      if (res.coverBytes.empty()) {
+        for (const auto& item : manifestList) {
+          if (toLowerAscii(item.properties).find("cover-image") != std::string::npos) {
+            if (tryExtractCoverImage(resolveZipPosixPath(opfDir, item.href), res.coverBytes, 0)) {
+              break;
+            }
+          }
+        }
+      }
+
+      // Tier 4b: EPUB 2 <meta name="cover" content="...">
+      if (res.coverBytes.empty()) {
+        for (const auto& cid : metaCoverContents) {
+          std::string targetHref;
+          auto it = manifestById.find(cid);
+          if (it != manifestById.end()) {
+            targetHref = manifestList[it->second].href;
+          } else {
+            auto itLow = manifestByIdLow.find(toLowerAscii(cid));
+            if (itLow != manifestByIdLow.end()) {
+              targetHref = manifestList[itLow->second].href;
+            }
+          }
+          if (!targetHref.empty() &&
+              tryExtractCoverImage(resolveZipPosixPath(opfDir, targetHref), res.coverBytes, 0)) {
+            break;
+          }
+          // Fallback: sometimes content="..." is directly a filename or relative href
+          if (tryExtractCoverImage(resolveZipPosixPath(opfDir, cid), res.coverBytes, 0)) {
+            break;
+          }
+        }
+      }
+
+      // Tier 4c: <meta property="cover-image">path</meta>
+      if (res.coverBytes.empty()) {
+        for (const auto& ch : metaCoverProps) {
+          std::string targetHref = ch;
+          auto it = manifestByIdLow.find(toLowerAscii(ch));
+          if (it != manifestByIdLow.end()) targetHref = manifestList[it->second].href;
+          if (tryExtractCoverImage(resolveZipPosixPath(opfDir, targetHref), res.coverBytes, 0)) {
+            break;
+          }
+        }
+      }
+
+      // Tier 4d: <guide><reference type="cover" href="..."/></guide>
+      if (res.coverBytes.empty()) {
+        for (const auto& gh : guideCoverHrefs) {
+          if (tryExtractCoverImage(resolveZipPosixPath(opfDir, gh), res.coverBytes, 0)) {
+            break;
+          }
+        }
+      }
+
+      // Tier 4e: Manifest item with "cover" or "bia" in id/href (images first, then XHTML/SVG)
+      if (res.coverBytes.empty()) {
+        for (int pass = 0; pass < 2 && res.coverBytes.empty(); ++pass) {
+          for (const auto& item : manifestList) {
+            bool isImgMime = (toLowerAscii(item.mediaType).rfind("image/", 0) == 0);
+            if ((pass == 0) != isImgMime) continue;
+            std::string idNorm = normalizeVi(item.id);
+            std::string hrefNorm = normalizeVi(item.href);
+            if (idNorm.find("cover") != std::string::npos ||
+                hrefNorm.find("cover") != std::string::npos ||
+                idNorm.find("bia") != std::string::npos ||
+                hrefNorm.find("bia") != std::string::npos) {
+              if (tryExtractCoverImage(resolveZipPosixPath(opfDir, item.href), res.coverBytes, 0)) {
+                break;
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -666,7 +886,43 @@ EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
         spineHrefs.push_back(name);
       }
     }
-    std::sort(spineHrefs.begin(), spineHrefs.end());
+    std::sort(spineHrefs.begin(), spineHrefs.end(), [](const std::string& a, const std::string& b) {
+      return naturalCompare(a, b) < 0;
+    });
+  }
+
+  // Tier 5 fallback: first image inside first few spine pages, or first image archive entry
+  if (res.coverBytes.empty()) {
+    size_t probePages = std::min<size_t>(spineHrefs.size(), 4);
+    for (size_t i = 0; i < probePages; ++i) {
+      if (tryExtractCoverImage(spineHrefs[i], res.coverBytes, 0)) {
+        break;
+      }
+    }
+  }
+  if (res.coverBytes.empty()) {
+    std::vector<std::string> archiveImgs;
+    for (const auto& name : entryNames) {
+      std::string k = normalizeZipKey(name);
+      if (k.rfind("__macosx/", 0) == 0) continue;
+      std::string base = fs::path(k).filename().string();
+      if (base.rfind("._", 0) == 0) continue;
+      std::string ext = toLowerAscii(fs::path(k).extension().string());
+      if (isImageExt(ext)) archiveImgs.push_back(name);
+    }
+    std::sort(archiveImgs.begin(), archiveImgs.end(), [](const std::string& a, const std::string& b) {
+      auto score = [](const std::string& p) {
+        std::string n = normalizeVi(p);
+        if (n.find("cover") != std::string::npos || n.find("bia") != std::string::npos) return 0;
+        return 1;
+      };
+      int sa = score(a), sb = score(b);
+      if (sa != sb) return sa < sb;
+      return naturalCompare(a, b) < 0;
+    });
+    for (const auto& imgPath : archiveImgs) {
+      if (tryExtractCoverImage(imgPath, res.coverBytes, 0)) break;
+    }
   }
 
   res.estimatedPages = std::max(1, static_cast<int>(spineHrefs.size()));
@@ -757,18 +1013,32 @@ std::vector<std::string> listCbzEntries(const std::string& filePath) {
 std::string findSidecarCover(const fs::path& bookPath) {
   fs::path dir = bookPath.parent_path();
   std::string stemLow = toLowerAscii(bookPath.stem().string());
+  int bestTier = 99;
+  std::string bestPath;
   std::error_code ec;
   for (const auto& entry : fs::directory_iterator(dir, ec)) {
     if (!entry.is_regular_file(ec)) continue;
     std::string fname = entry.path().filename().string();
-    if (!fname.empty() && fname[0] == '.') continue;
+    if (fname.empty() || fname[0] == '.') continue;
     std::string ext = toLowerAscii(entry.path().extension().string());
     if (!isImageExt(ext)) continue;
-    if (toLowerAscii(entry.path().stem().string()) == stemLow) {
-      return entry.path().string();
+
+    std::string entryStem = entry.path().stem().string();
+    std::string entryStemLow = toLowerAscii(entryStem);
+    int tier = 99;
+    if (entryStemLow == stemLow) {
+      tier = 1; // Tier 1: Same filename stem as book
+    } else if (entryStemLow == "cover") {
+      tier = 2; // Tier 2: cover.*
+    } else if (normalizeVi(entryStem) == "bia") {
+      tier = 3; // Tier 3: bìa.* / bia.*
+    }
+    if (tier < bestTier || (tier == bestTier && !bestPath.empty() && entry.path().string() < bestPath)) {
+      bestTier = tier;
+      bestPath = entry.path().string();
     }
   }
-  return {};
+  return bestPath;
 }
 
 // Decode JPEG/PNG via stb_image or fallback via MuPDF (WebP, etc.)
@@ -1045,9 +1315,17 @@ std::vector<BookItem> BookStore::scanBooksDirectory(const std::vector<BookItem>&
       item.author = "Truyện Tranh";
       item.synopsis = "Truyện tranh CBZ gồm " + std::to_string(item.totalPages) + " trang hình ảnh.";
       if (item.coverImagePath.empty() && !entries.empty()) {
+        std::string cbzCoverEntry = entries[0];
+        for (const auto& e : entries) {
+          std::string sn = normalizeVi(fs::path(e).stem().string());
+          if (sn == "cover" || sn == "bia") {
+            cbzCoverEntry = e;
+            break;
+          }
+        }
         mz_zip_archive zip{};
         if (mz_zip_reader_init_file(&zip, fullPath.c_str(), 0)) {
-          int idx0 = mz_zip_reader_locate_file(&zip, entries[0].c_str(), nullptr, 0);
+          int idx0 = mz_zip_reader_locate_file(&zip, cbzCoverEntry.c_str(), nullptr, 0);
           if (idx0 >= 0) {
             size_t sz = 0;
             void* ptr = mz_zip_reader_extract_to_heap(&zip, static_cast<mz_uint>(idx0), &sz, 0);
@@ -1136,7 +1414,7 @@ std::vector<BookItem> BookStore::scanBooksDirectory(const std::vector<BookItem>&
     }
     arr.push_back(std::move(j));
   }
-  writeJsonAtomic(cacheFile_, {{"version", 1}, {"books", arr}});
+  writeJsonAtomic(cacheFile_, {{"version", 2}, {"books", arr}});
 
   {
     std::lock_guard<std::mutex> lock(indexMtx_);
@@ -1150,6 +1428,7 @@ namespace {
 
 std::vector<BookItem> parseCachedBooks(const json& cacheJson) {
   std::vector<BookItem> out;
+  if (cacheJson.value("version", 1) < 2) return out;
   if (!cacheJson.contains("books") || !cacheJson["books"].is_array()) return out;
   for (const auto& j : cacheJson["books"]) {
     BookItem b;
@@ -1262,6 +1541,8 @@ PersistedStateBundle parseSettingsBundle(const json& sj) {
     out.settings.lineHeight = s.value("lineHeight", 1.65f);
     out.settings.brightness = std::max(20, std::min(100, s.value("brightness", 100)));
     out.settings.warmth = std::max(0, std::min(65, s.value("warmth", 12)));
+    out.settings.uiBrightness = std::max(60, std::min(160, s.value("uiBrightness", 100)));
+    out.settings.uiTone = std::max(-50, std::min(50, s.value("uiTone", 0)));
     out.settings.twoPageSpread = s.value("twoPageSpread", true);
     int rot = s.value("rotation", 0);
     if (rot == 90 || rot == 180 || rot == 270) out.settings.rotation = rot;
@@ -1342,6 +1623,8 @@ void BookStore::saveState(const PersistedStateBundle& bundle,
     {"lineHeight", bundle.settings.lineHeight},
     {"brightness", bundle.settings.brightness},
     {"warmth", bundle.settings.warmth},
+    {"uiBrightness", bundle.settings.uiBrightness},
+    {"uiTone", bundle.settings.uiTone},
     {"twoPageSpread", bundle.settings.twoPageSpread},
     {"rotation", bundle.settings.rotation},
     {"fontFamily", bundle.settings.fontSerif ? "serif" : "sans"},
@@ -1772,7 +2055,7 @@ void BookStore::workerLoop() {
         fz_catch(ctx) {}
 
         // Update cache.json entry safely
-        json cj = readJsonSafe(cacheFile_, {{"version", 1}, {"books", json::array()}});
+        json cj = readJsonSafe(cacheFile_, {{"version", 2}, {"books", json::array()}});
         if (cj.contains("books") && cj["books"].is_array()) {
           for (auto& bj : cj["books"]) {
             if (bj.value("id", "") == job.bookId) {

@@ -918,6 +918,64 @@ void Gfx::drawTexturedQuad2D(GLuint tex,
   glUseProgram(0);
 }
 
+void Gfx::setUiDisplayAdjust(int brightness, int tone) {
+  uiBrightness_ = std::clamp(brightness, 60, 160);
+  uiTone_ = std::clamp(tone, -50, 50);
+}
+
+NVGcolor Gfx::ui(NVGcolor c) const {
+  if (uiBrightness_ == 100 && uiTone_ == 0) return c;
+
+  float r = std::clamp(c.r, 0.0f, 1.0f);
+  float g = std::clamp(c.g, 0.0f, 1.0f);
+  float b = std::clamp(c.b, 0.0f, 1.0f);
+
+  if (uiBrightness_ > 100) {
+    float bNorm = static_cast<float>(uiBrightness_ - 100) / 60.0f;
+    float gamma = 1.0f / (1.0f + 0.85f * bNorm);
+    auto lift = [&](float v) {
+      if (v <= 0.0005f) return 0.0f;
+      return std::clamp(std::pow(v, gamma), 0.0f, 1.0f);
+    };
+    r = lift(r);
+    g = lift(g);
+    b = lift(b);
+  } else if (uiBrightness_ < 100) {
+    float k = static_cast<float>(uiBrightness_) / 100.0f;
+    float gamma = 1.0f + (1.0f - k) * 0.75f;
+    float gain = 0.35f + 0.65f * k;
+    auto dim = [&](float v) {
+      if (v <= 0.0005f) return 0.0f;
+      return std::clamp(std::pow(v, gamma) * gain, 0.0f, 1.0f);
+    };
+    r = dim(r);
+    g = dim(g);
+    b = dim(b);
+  }
+
+  if (uiTone_ > 0) {
+    float t = static_cast<float>(uiTone_) / 50.0f;
+    r = std::clamp(r * (1.0f + 0.18f * t), 0.0f, 1.0f);
+    g = std::clamp(g * (1.0f + 0.03f * t), 0.0f, 1.0f);
+    b = std::clamp(b * (1.0f - 0.34f * t), 0.0f, 1.0f);
+  } else if (uiTone_ < 0) {
+    float t = static_cast<float>(-uiTone_) / 50.0f;
+    r = std::clamp(r * (1.0f - 0.26f * t), 0.0f, 1.0f);
+    g = std::clamp(g * (1.0f - 0.02f * t), 0.0f, 1.0f);
+    b = std::clamp(b * (1.0f + 0.24f * t), 0.0f, 1.0f);
+  }
+
+  return nvgRGBAf(r, g, b, c.a);
+}
+
+NVGcolor Gfx::ui(uint8_t r, uint8_t g, uint8_t b, uint8_t a) const {
+  return ui(nvgRGBA(r, g, b, a));
+}
+
+NVGcolor Gfx::ui(ColorRGBA c, float alphaMul) const {
+  return ui(toNvg(c, alphaMul));
+}
+
 NVGcolor Gfx::toNvg(ColorRGBA c, float alphaMul) {
   uint8_t a = static_cast<uint8_t>(std::max(0.0f, std::min(255.0f, c.a * alphaMul)));
   return nvgRGBA(c.r, c.g, c.b, a);

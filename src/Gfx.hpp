@@ -103,6 +103,12 @@ public:
                           float srcV1 = 1.0f,
                           float alpha = 1.0f);
 
+  // Global UI brightness & tone adjustment (does not affect book covers)
+  void setUiDisplayAdjust(int brightness, int tone);
+  NVGcolor ui(NVGcolor c) const;
+  NVGcolor ui(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) const;
+  NVGcolor ui(ColorRGBA c, float alphaMul = 1.0f) const;
+
   // Static helpers
   static NVGcolor toNvg(ColorRGBA c, float alphaMul = 1.0f);
   static float cubicBezier(float t, float x1, float y1, float x2, float y2);
@@ -155,6 +161,8 @@ private:
   int fbWidth_ = 1280;
   int fbHeight_ = 720;
   uint64_t tick_ = 1;
+  int uiBrightness_ = 100;
+  int uiTone_ = 0;
 
   // GLES2 3D card + glow shaders
   GLuint cardProg_ = 0;

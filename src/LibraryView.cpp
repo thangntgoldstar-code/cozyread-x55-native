@@ -34,19 +34,20 @@ void buildProjectedRingEllipse(NVGcontext* vg,
   nvgClosePath(vg);
 }
 
-void drawBatteryBadge(NVGcontext* vg,
+void drawBatteryBadge(const Gfx& gfx,
+                      NVGcontext* vg,
                       float rightX,
                       float centerY,
                       const BatteryInfo& bat,
                       float timeSec) {
   int safeLevel = std::max(0, std::min(100, bat.level));
-  NVGcolor col = bat.charging
-                   ? nvgRGBA(0x7d, 0xd3, 0xfc, 255) // sky-300
-                   : safeLevel <= 15
-                       ? nvgRGBA(0xfb, 0x71, 0x85, 255) // rose-400
-                       : safeLevel <= 30
-                           ? nvgRGBA(0xfc, 0xd3, 0x4d, 255) // amber-300
-                           : nvgRGBA(0x6e, 0xe7, 0xb7, 255); // emerald-300
+  NVGcolor col = gfx.ui(bat.charging
+                            ? nvgRGBA(0x7d, 0xd3, 0xfc, 255) // sky-300
+                            : safeLevel <= 15
+                                ? nvgRGBA(0xfb, 0x71, 0x85, 255) // rose-400
+                                : safeLevel <= 30
+                                    ? nvgRGBA(0xfc, 0xd3, 0x4d, 255) // amber-300
+                                    : nvgRGBA(0x6e, 0xe7, 0xb7, 255)); // emerald-300
 
   if (!bat.charging && safeLevel <= 15) {
     float pulse = 0.55f + 0.45f * std::sin(timeSec * 5.0f);
@@ -97,8 +98,10 @@ void LibraryView::update(float dt, const LibraryRenderContext& ctx) {
   int count = static_cast<int>(ctx.filteredBooks.size());
   int safeIdx = count > 0 ? std::clamp(ctx.selectedIndex, 0, count - 1) : 0;
 
-  // Shortest circular wrap for ring & sphere modes when looping 0 <-> count-1
-  if (count > 2 && (ctx.viewMode == LibraryViewMode::Ring || ctx.viewMode == LibraryViewMode::Sphere)) {
+  // Shortest circular wrap for ring, sphere & cascade modes when looping 0 <-> count-1
+  if (count > 2 && (ctx.viewMode == LibraryViewMode::Ring ||
+                    ctx.viewMode == LibraryViewMode::Sphere ||
+                    ctx.viewMode == LibraryViewMode::Cascade)) {
     float diff = static_cast<float>(safeIdx) - anim_.animSelectedIdx;
     if (diff > count * 0.5f) anim_.animSelectedIdx += count;
     else if (diff < -count * 0.5f) anim_.animSelectedIdx -= count;
@@ -201,8 +204,8 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
   // 1a. Library Background
   if (isBookshelf) {
     NVGpaint bg = nvgLinearGradient(vg, 0, 0, 0, LOGICAL_H,
-                                    nvgRGBA(0x16, 0x13, 0x11, 255),
-                                    nvgRGBA(0x12, 0x0e, 0x0c, 255));
+                                    gfx.ui(0x16, 0x13, 0x11, 255),
+                                    gfx.ui(0x12, 0x0e, 0x0c, 255));
     nvgBeginPath(vg);
     nvgRect(vg, 0, 0, LOGICAL_W, LOGICAL_H);
     nvgFillPaint(vg, bg);
@@ -210,8 +213,8 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
   } else {
     NVGpaint bg = nvgRadialGradient(vg, LOGICAL_W * 0.5f, LOGICAL_H * 0.35f,
                                     20.0f, LOGICAL_W * 0.68f,
-                                    nvgRGBA(0x12, 0x1e, 0x36, 255),
-                                    nvgRGBA(0x04, 0x06, 0x0b, 255));
+                                    gfx.ui(0x12, 0x1e, 0x36, 255),
+                                    gfx.ui(0x04, 0x06, 0x0b, 255));
     nvgBeginPath(vg);
     nvgRect(vg, 0, 0, LOGICAL_W, LOGICAL_H);
     nvgFillPaint(vg, bg);
@@ -220,10 +223,10 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
 
   // 1b. Dynamic Ambient Color Wash
   if (activeBook) {
-    NVGcolor ambCol = nvgRGBA(static_cast<uint8_t>(anim_.ambR),
-                              static_cast<uint8_t>(anim_.ambG),
-                              static_cast<uint8_t>(anim_.ambB),
-                              static_cast<uint8_t>(anim_.ambA));
+    NVGcolor ambCol = gfx.ui(static_cast<uint8_t>(anim_.ambR),
+                             static_cast<uint8_t>(anim_.ambG),
+                             static_cast<uint8_t>(anim_.ambB),
+                             static_cast<uint8_t>(anim_.ambA));
     NVGpaint wash = nvgRadialGradient(vg, LOGICAL_W * 0.5f, LOGICAL_H * 0.45f,
                                       0.0f, LOGICAL_W * 0.42f,
                                       ambCol, nvgRGBA(0, 0, 0, 0));
@@ -242,7 +245,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
     if (ctx.viewMode == LibraryViewMode::CoverFlow) {
       float floorTop = mainBottom - mainH * 0.40f;
       NVGpaint fg = nvgLinearGradient(vg, 0, floorTop, 0, mainBottom,
-                                      nvgRGBA(8, 47, 73, 64), nvgRGBA(0, 0, 0, 242));
+                                      gfx.ui(8, 47, 73, 64), gfx.ui(0, 0, 0, 242));
       nvgBeginPath(vg);
       nvgRect(vg, 0, floorTop, LOGICAL_W, mainBottom - floorTop);
       nvgFillPaint(vg, fg);
@@ -250,13 +253,13 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       nvgBeginPath(vg);
       nvgMoveTo(vg, 0, floorTop);
       nvgLineTo(vg, LOGICAL_W, floorTop);
-      nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 30));
+      nvgStrokeColor(vg, gfx.ui(255, 255, 255, 30));
       nvgStrokeWidth(vg, 1.0f);
       nvgStroke(vg);
     } else if (ctx.viewMode == LibraryViewMode::Ring) {
       float floorTop = mainBottom - mainH * 0.40f;
       NVGpaint fg = nvgLinearGradient(vg, 0, floorTop, 0, mainBottom,
-                                      nvgRGBA(8, 47, 73, 51), nvgRGBA(0, 0, 0, 255));
+                                      gfx.ui(8, 47, 73, 51), gfx.ui(0, 0, 0, 255));
       nvgBeginPath(vg);
       nvgRect(vg, 0, floorTop, LOGICAL_W, mainBottom - floorTop);
       nvgFillPaint(vg, fg);
@@ -264,7 +267,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       nvgBeginPath(vg);
       nvgMoveTo(vg, 0, floorTop);
       nvgLineTo(vg, LOGICAL_W, floorTop);
-      nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 26));
+      nvgStrokeColor(vg, gfx.ui(255, 255, 255, 26));
       nvgStrokeWidth(vg, 1.0f);
       nvgStroke(vg);
 
@@ -276,7 +279,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       nvgTranslate(vg, svgOx + 350.0f, svgOy + 64.0f);
       nvgScale(vg, 1.0f, 44.0f / 280.0f);
       NVGpaint rg = nvgRadialGradient(vg, 0, 0, 0, 280.0f,
-                                      nvgRGBA(56, 189, 248, 30), nvgRGBA(56, 189, 248, 0));
+                                      gfx.ui(56, 189, 248, 30), gfx.ui(56, 189, 248, 0));
       nvgBeginPath(vg);
       nvgCircle(vg, 0, 0, 280.0f);
       nvgFillPaint(vg, rg);
@@ -286,8 +289,8 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       // Inner projected ellipse
       buildProjectedRingEllipse(vg, svgOx, svgOy, 0.86f);
       NVGpaint innerGrad = nvgLinearGradient(vg, 0, svgOy, 0, svgOy + 124.0f,
-                                             nvgRGBA(56, 189, 248, 16),
-                                             nvgRGBA(96, 165, 250, 72));
+                                             gfx.ui(56, 189, 248, 16),
+                                             gfx.ui(96, 165, 250, 72));
       nvgStrokePaint(vg, innerGrad);
       nvgStrokeWidth(vg, 0.85f);
       nvgStroke(vg);
@@ -295,15 +298,15 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       // Outer projected ellipse
       buildProjectedRingEllipse(vg, svgOx, svgOy, 1.0f);
       NVGpaint outerGrad = nvgLinearGradient(vg, 0, svgOy, 0, svgOy + 124.0f,
-                                             nvgRGBA(56, 189, 248, 42),
-                                             nvgRGBA(125, 211, 252, 199));
+                                             gfx.ui(56, 189, 248, 42),
+                                             gfx.ui(125, 211, 252, 199));
       nvgStrokePaint(vg, outerGrad);
       nvgStrokeWidth(vg, 1.25f);
       nvgStroke(vg);
     } else if (ctx.viewMode == LibraryViewMode::Cascade) {
       float floorTop = mainBottom - mainH * 0.40f;
       NVGpaint fg = nvgLinearGradient(vg, 0, floorTop, 0, mainBottom,
-                                      nvgRGBA(15, 23, 42, 64), nvgRGBA(0, 0, 0, 255));
+                                      gfx.ui(15, 23, 42, 64), gfx.ui(0, 0, 0, 255));
       nvgBeginPath(vg);
       nvgRect(vg, 0, floorTop, LOGICAL_W, mainBottom - floorTop);
       nvgFillPaint(vg, fg);
@@ -311,13 +314,13 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       nvgBeginPath(vg);
       nvgMoveTo(vg, 0, floorTop);
       nvgLineTo(vg, LOGICAL_W, floorTop);
-      nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 30));
+      nvgStrokeColor(vg, gfx.ui(255, 255, 255, 30));
       nvgStrokeWidth(vg, 1.0f);
       nvgStroke(vg);
     } else if (ctx.viewMode == LibraryViewMode::Sphere) {
       float floorTop = mainBottom - mainH * 0.36f;
       NVGpaint fg = nvgLinearGradient(vg, 0, floorTop, 0, mainBottom,
-                                      nvgRGBA(8, 47, 73, 38), nvgRGBA(0, 0, 0, 255));
+                                      gfx.ui(8, 47, 73, 38), gfx.ui(0, 0, 0, 255));
       nvgBeginPath(vg);
       nvgRect(vg, 0, floorTop, LOGICAL_W, mainBottom - floorTop);
       nvgFillPaint(vg, fg);
@@ -325,7 +328,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       nvgBeginPath(vg);
       nvgMoveTo(vg, 0, floorTop);
       nvgLineTo(vg, LOGICAL_W, floorTop);
-      nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 26));
+      nvgStrokeColor(vg, gfx.ui(255, 255, 255, 26));
       nvgStrokeWidth(vg, 1.0f);
       nvgStroke(vg);
 
@@ -345,13 +348,13 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
         nvgStroke(vg);
         nvgRestore(vg);
       };
-      drawOrb(250, 96, 0, nvgRGBA(56, 189, 248, 140), 1.0f);
-      drawOrb(230, 72, -14, nvgRGBA(96, 165, 250, 125), 0.9f);
-      drawOrb(230, 72, 14, nvgRGBA(56, 189, 248, 125), 0.9f);
+      drawOrb(250, 96, 0, gfx.ui(56, 189, 248, 140), 1.0f);
+      drawOrb(230, 72, -14, gfx.ui(96, 165, 250, 125), 0.9f);
+      drawOrb(230, 72, 14, gfx.ui(56, 189, 248, 125), 0.9f);
     } else if (ctx.viewMode == LibraryViewMode::FanDeck) {
       float floorTop = mainBottom - mainH * 0.38f;
       NVGpaint fg = nvgLinearGradient(vg, 0, floorTop, 0, mainBottom,
-                                      nvgRGBA(15, 23, 42, 51), nvgRGBA(0, 0, 0, 255));
+                                      gfx.ui(15, 23, 42, 51), gfx.ui(0, 0, 0, 255));
       nvgBeginPath(vg);
       nvgRect(vg, 0, floorTop, LOGICAL_W, mainBottom - floorTop);
       nvgFillPaint(vg, fg);
@@ -359,13 +362,13 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       nvgBeginPath(vg);
       nvgMoveTo(vg, 0, floorTop);
       nvgLineTo(vg, LOGICAL_W, floorTop);
-      nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 26));
+      nvgStrokeColor(vg, gfx.ui(255, 255, 255, 26));
       nvgStrokeWidth(vg, 1.0f);
       nvgStroke(vg);
     } else if (ctx.viewMode == LibraryViewMode::Spotlight) {
       float floorTop = mainMidY + 12.0f;
       NVGpaint fg = nvgLinearGradient(vg, 0, floorTop, 0, mainBottom,
-                                      nvgRGBA(15, 23, 42, 56), nvgRGBA(0, 0, 0, 255));
+                                      gfx.ui(15, 23, 42, 56), gfx.ui(0, 0, 0, 255));
       nvgBeginPath(vg);
       nvgRect(vg, 0, floorTop, LOGICAL_W, std::max(0.0f, mainBottom - floorTop));
       nvgFillPaint(vg, fg);
@@ -373,7 +376,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       nvgBeginPath(vg);
       nvgMoveTo(vg, 0, floorTop);
       nvgLineTo(vg, LOGICAL_W, floorTop);
-      nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 30));
+      nvgStrokeColor(vg, gfx.ui(255, 255, 255, 30));
       nvgStrokeWidth(vg, 1.0f);
       nvgStroke(vg);
     }
@@ -488,16 +491,27 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       }
     } else if (ctx.viewMode == LibraryViewMode::Cascade) {
       float cy = mainMidY - 22.0f + stageTy;
+      float fc = static_cast<float>(count);
       for (int i = 0; i < count; ++i) {
-        int intOff = (i - safeIdx + count) % count;
-        if (intOff > 5) continue;
-        bool isFront = (intOff == 0);
-        float offset = static_cast<float>(intOff);
-        float tx = -115.0f + offset * 76.0f;
-        float ty = offset * 2.0f;
-        float tz = 90.0f - offset * 55.0f;
-        float sc = (isFront ? 1.05f : std::max(0.70f, 0.92f - offset * 0.06f)) * stageScale;
-        float op = std::max(0.35f, 1.0f - offset * 0.13f) * stageAlpha;
+        float off = static_cast<float>(i) - anim_.animSelectedIdx;
+        while (off < -0.95f) off += fc;
+        while (off >= fc - 0.95f) off -= fc;
+        if (off < -0.90f || off > 5.85f) continue;
+
+        bool isFront = (i == safeIdx);
+        float blendFront = (off >= 0.0f)
+                               ? std::max(0.0f, 1.0f - off)
+                               : std::max(0.0f, 1.0f + off * 0.4f);
+        float peelFade = (off < 0.0f) ? std::clamp(1.0f + off / 0.88f, 0.0f, 1.0f) : 1.0f;
+        float backFade = (off > 5.0f) ? std::clamp((5.85f - off) / 0.85f, 0.0f, 1.0f) : 1.0f;
+
+        float tx = (off >= 0.0f) ? (-115.0f + off * 76.0f) : (-115.0f + off * 96.0f);
+        float ty = std::max(0.0f, off) * 2.0f;
+        float tz = (off >= 0.0f) ? (90.0f - off * 55.0f) : (90.0f - off * 65.0f);
+        float baseSc = std::max(0.70f, 0.92f - std::max(0.0f, off) * 0.06f);
+        float frontSc = 1.05f + std::max(0.0f, -off) * 0.08f;
+        float sc = (frontSc * blendFront + baseSc * (1.0f - blendFront)) * stageScale;
+        float op = std::max(0.35f, 1.0f - std::max(0.0f, off) * 0.13f) * peelFade * backFade * stageAlpha;
 
         CardDrawSpec spec;
         spec.book = &ctx.filteredBooks[i];
@@ -513,10 +527,11 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
         spec.scale = sc;
         spec.opacity = op;
         spec.isSelected = isFront;
-        spec.ringWidth = isFront ? 2.0f : 1.0f;
-        spec.ringColor = isFront ? ColorRGBA{0x38, 0xbd, 0xf8, 255}
-                                 : ColorRGBA{255, 255, 255, 64};
-        if (isFront) {
+        spec.ringWidth = (isFront || blendFront > 0.5f) ? 2.0f : 1.0f;
+        spec.ringColor = (isFront || blendFront > 0.5f)
+                             ? ColorRGBA{0x38, 0xbd, 0xf8, 255}
+                             : ColorRGBA{255, 255, 255, 64};
+        if (isFront || blendFront > 0.5f) {
           spec.glowRadius = 30.0f;
           spec.glowColor = {56, 189, 248, 133};
         } else {
@@ -525,8 +540,8 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
           spec.glowColor = {0, 0, 0, 170};
         }
         spec.drawReflection = true;
-        spec.reflectionOpacity = 0.90f;
-        spec.zOrder = 40.0f - offset;
+        spec.reflectionOpacity = 0.90f * peelFade * backFade;
+        spec.zOrder = 40.0f - off;
         cards.push_back(spec);
       }
     } else if (ctx.viewMode == LibraryViewMode::Sphere) {
@@ -536,16 +551,21 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
         while (rel > count * 0.5f) rel -= count;
         while (rel < -count * 0.5f) rel += count;
         bool isCenter = (i == safeIdx);
+        float blendCenter = Gfx::easeOut(std::max(0.0f, 1.0f - std::fabs(rel)));
         float theta = (rel / std::max(1, count)) * NVG_PI * 2.0f;
-        float lat = isCenter ? 0.0f : std::sin(i * 1.9f + anim_.animSphereTilt * 0.5f) * 0.65f;
+        float lat = std::sin(i * 1.9f + anim_.animSphereTilt * 0.5f) * 0.65f * (1.0f - blendCenter);
         constexpr float Rx = 236.0f;
         constexpr float Ry = 84.0f;
-        float x = isCenter ? 0.0f : std::sin(theta) * std::cos(lat) * Rx;
-        float y = isCenter ? -6.0f : std::sin(lat) * Ry;
-        float z = isCenter ? 1.0f : std::cos(theta) * std::cos(lat);
-        float depthNorm = (z + 1.0f) * 0.5f;
-        float sc = (isCenter ? 1.06f : 0.45f + depthNorm * 0.42f) * stageScale;
-        float op = (isCenter ? 1.0f : 0.34f + depthNorm * 0.62f) * stageAlpha;
+        float orbX = std::sin(theta) * std::cos(lat) * Rx;
+        float orbY = std::sin(lat) * Ry;
+        float orbZ = std::cos(theta) * std::cos(lat);
+        float depthNorm = (orbZ + 1.0f) * 0.5f;
+        float x = orbX * (1.0f - blendCenter);
+        float y = orbY * (1.0f - blendCenter) + (-6.0f) * blendCenter;
+        float orbSc = 0.45f + depthNorm * 0.42f;
+        float orbOp = 0.34f + depthNorm * 0.62f;
+        float sc = (orbSc * (1.0f - blendCenter) + 1.06f * blendCenter) * stageScale;
+        float op = (orbOp * (1.0f - blendCenter) + 1.0f * blendCenter) * stageAlpha;
 
         CardDrawSpec spec;
         spec.book = &ctx.filteredBooks[i];
@@ -559,16 +579,17 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
         spec.scale = sc;
         spec.opacity = op;
         spec.isSelected = isCenter;
-        spec.ringWidth = isCenter ? 2.0f : 1.0f;
-        spec.ringColor = isCenter ? ColorRGBA{0x7d, 0xd3, 0xfc, 255}
-                                  : ColorRGBA{0x7d, 0xd3, 0xfc, 89};
-        if (isCenter) {
-          spec.glowRadius = 32.0f;
-          spec.glowColor = {56, 189, 248, 166};
+        spec.ringWidth = (isCenter || blendCenter > 0.5f) ? 2.0f : 1.0f;
+        spec.ringColor = (isCenter || blendCenter > 0.5f)
+                             ? ColorRGBA{0x7d, 0xd3, 0xfc, 255}
+                             : ColorRGBA{0x7d, 0xd3, 0xfc, 89};
+        if (blendCenter > 0.1f) {
+          spec.glowRadius = 32.0f * blendCenter;
+          spec.glowColor = {56, 189, 248, static_cast<uint8_t>(166 * blendCenter)};
         }
-        spec.drawReflection = (isCenter || depthNorm > 0.65f);
-        spec.reflectionOpacity = isCenter ? 0.92f : 0.55f;
-        spec.zOrder = isCenter ? 60.0f : depthNorm * 45.0f;
+        spec.drawReflection = (blendCenter > 0.15f || depthNorm > 0.65f);
+        spec.reflectionOpacity = 0.55f * (1.0f - blendCenter) + 0.92f * blendCenter;
+        spec.zOrder = (depthNorm * 45.0f) * (1.0f - blendCenter) + 60.0f * blendCenter;
         cards.push_back(spec);
       }
     } else if (ctx.viewMode == LibraryViewMode::FanDeck) {
@@ -611,8 +632,8 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
           spec.glowOffsetY = 10.0f;
           spec.glowColor = {0, 0, 0, 150};
         }
-        spec.drawReflection = (absO <= 1.2f);
-        spec.reflectionOpacity = isCenter ? 0.85f : 0.50f;
+        spec.drawReflection = (absO <= 3.6f);
+        spec.reflectionOpacity = 0.85f * blendCenter + std::max(0.16f, 0.78f - absO * 0.21f) * (1.0f - blendCenter);
         spec.zOrder = 30.0f - absO;
         cards.push_back(spec);
       }
@@ -790,7 +811,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       float sw = LOGICAL_W - 48.0f;
       // Drop shadow below plank
       NVGpaint sh = nvgLinearGradient(vg, 0, sp.shelfY + 12.0f, 0, sp.shelfY + 30.0f,
-                                      nvgRGBA(0, 0, 0, 180), nvgRGBA(0, 0, 0, 0));
+                                      gfx.ui(0, 0, 0, 180), gfx.ui(0, 0, 0, 0));
       nvgBeginPath(vg);
       nvgRect(vg, sx, sp.shelfY + 12.0f, sw, 18.0f);
       nvgFillPaint(vg, sh);
@@ -798,15 +819,15 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
 
       // Wood plank gradient #664632 -> #432b1d -> #23150d
       NVGpaint wood = nvgLinearGradient(vg, 0, sp.shelfY, 0, sp.shelfY + 12.0f,
-                                        nvgRGBA(0x66, 0x46, 0x32, 255),
-                                        nvgRGBA(0x23, 0x15, 0x0d, 255));
+                                        gfx.ui(0x66, 0x46, 0x32, 255),
+                                        gfx.ui(0x23, 0x15, 0x0d, 255));
       nvgBeginPath(vg);
       nvgRoundedRect(vg, sx, sp.shelfY, sw, 12.0f, 2.0f);
       nvgFillPaint(vg, wood);
       nvgFill(vg);
 
       Gfx::drawFlushRect(vg, sx, sp.shelfY, sw, 12.0f, 2.0f,
-                         nvgRGBA(0, 0, 0, 0), nvgRGBA(253, 230, 138, 31), 1.0f, true);
+                         nvgRGBA(0, 0, 0, 0), gfx.ui(253, 230, 138, 31), 1.0f, true);
     }
     nvgRestore(vg);
     nvgEndFrame(vg);
@@ -829,11 +850,11 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
   if (count == 0) {
     float cx = LOGICAL_W * 0.5f;
     float cy = mainMidY - 12.0f;
-    drawIcon(vg, IconId::Library, cx - 18.0f, cy - 36.0f, 36.0f, nvgRGBA(148, 163, 184, 102), 1.8f);
+    drawIcon(vg, IconId::Library, cx - 18.0f, cy - 36.0f, 36.0f, gfx.ui(148, 163, 184, 102), 1.8f);
     nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_TOP);
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 14.0f);
-    nvgFillColor(vg, nvgRGBA(0xcb, 0xd5, 0xe1, 255));
+    nvgFillColor(vg, gfx.ui(0xcb, 0xd5, 0xe1, 255));
     const char* emptyTitle =
         ctx.activeFolder == "favorites"
             ? "Chưa có sách Yêu thích nào"
@@ -844,7 +865,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
 
     nvgFontFace(vg, "sans");
     nvgFontSize(vg, 12.0f);
-    nvgFillColor(vg, nvgRGBA(0x64, 0x74, 0x8b, 255));
+    nvgFillColor(vg, gfx.ui(0x64, 0x74, 0x8b, 255));
     const char* emptySub =
         ctx.activeFolder == "favorites"
             ? "Chọn một cuốn sách rồi bấm [X] → [Y] để thêm vào Yêu thích"
@@ -855,15 +876,15 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
   } else {
     // Grid captions below covers
     for (const auto& gc : gridCaptions) {
-      NVGcolor bg = gc.selected ? nvgRGBA(15, 23, 42, 242) : nvgRGBA(14, 19, 28, 230);
-      NVGcolor bd = gc.selected ? nvgRGBA(56, 189, 248, 140) : nvgRGBA(255, 255, 255, 20);
+      NVGcolor bg = gfx.ui(gc.selected ? nvgRGBA(15, 23, 42, 242) : nvgRGBA(14, 19, 28, 230));
+      NVGcolor bd = gfx.ui(gc.selected ? nvgRGBA(56, 189, 248, 140) : nvgRGBA(255, 255, 255, 20));
       float capH = 51.0f;
       Gfx::drawFlushRect(vg, gc.x, gc.y, gc.w, capH, 6.0f, bg, bd, 1.0f, true);
 
       nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
       nvgFontFace(vg, "sans-semi");
       nvgFontSize(vg, 10.0f);
-      nvgFillColor(vg, nvgRGBA(255, 255, 255, 255));
+      nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
       Gfx::drawTextTruncated(vg, gc.x + 8.0f, gc.y + 4.5f, gc.w - 16.0f, gc.book->title);
 
       nvgFontFace(vg, "mono");
@@ -872,13 +893,13 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       float fb[4];
       nvgTextBounds(vg, 0, 0, fmt, nullptr, fb);
       float fmtW = fb[2] - fb[0];
-      nvgFillColor(vg, nvgRGBA(125, 211, 252, 230));
+      nvgFillColor(vg, gfx.ui(125, 211, 252, 230));
       nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP);
       nvgText(vg, gc.x + gc.w - 8.0f, gc.y + 19.0f, fmt, nullptr);
 
       nvgFontFace(vg, "sans");
       nvgFontSize(vg, 9.0f);
-      nvgFillColor(vg, nvgRGBA(148, 163, 184, 255));
+      nvgFillColor(vg, gfx.ui(148, 163, 184, 255));
       nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
       Gfx::drawTextTruncated(vg, gc.x + 8.0f, gc.y + 19.0f, gc.w - 20.0f - fmtW, gc.book->author);
 
@@ -890,7 +911,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
       nvgFontFace(vg, "mono");
       nvgFontSize(vg, 8.5f);
-      nvgFillColor(vg, nvgRGBA(203, 213, 225, 255));
+      nvgFillColor(vg, gfx.ui(203, 213, 225, 255));
       nvgText(vg, gc.x + 8.0f, gc.y + 34.0f, pgBuf, nullptr);
       nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_TOP);
       nvgText(vg, gc.x + gc.w - 8.0f, gc.y + 34.0f, pctBuf, nullptr);
@@ -907,7 +928,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       float pillX = (LOGICAL_W - pillW) * 0.5f;
       float pillY = mainMidY + 106.0f + stageTy;
       Gfx::drawFlushRect(vg, pillX, pillY, pillW, pillH, 7.0f,
-                         nvgRGBA(255, 255, 255, 20), nvgRGBA(0, 0, 0, 0), 0.0f);
+                         gfx.ui(255, 255, 255, 20), nvgRGBA(0, 0, 0, 0), 0.0f);
       float dx = pillX + 12.0f;
       float dy = pillY + 4.0f;
       int startDot = 0;
@@ -920,7 +941,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
         float dw = isSel ? activeDotW : 6.0f;
         nvgBeginPath(vg);
         nvgRoundedRect(vg, dx, dy, dw, 6.0f, 3.0f);
-        nvgFillColor(vg, isSel ? nvgRGBA(255, 255, 255, 255) : nvgRGBA(255, 255, 255, 76));
+        nvgFillColor(vg, gfx.ui(isSel ? nvgRGBA(255, 255, 255, 255) : nvgRGBA(255, 255, 255, 76)));
         nvgFill(vg);
         dx += dw + 6.0f;
       }
@@ -931,24 +952,24 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
   // 3b. UNIFIED TOP BAR (h-10 = 40px)
   nvgBeginPath(vg);
   nvgRect(vg, 0, 0, LOGICAL_W, TOP_H);
-  nvgFillColor(vg, nvgRGBA(0, 0, 0, 102));
+  nvgFillColor(vg, gfx.ui(0, 0, 0, 102));
   nvgFill(vg);
   nvgBeginPath(vg);
   nvgMoveTo(vg, 0, TOP_H - 0.5f);
   nvgLineTo(vg, LOGICAL_W, TOP_H - 0.5f);
-  nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 20));
+  nvgStrokeColor(vg, gfx.ui(255, 255, 255, 20));
   nvgStrokeWidth(vg, 1.0f);
   nvgStroke(vg);
 
   // Left logo + CozyRead
   Gfx::drawFlushRect(vg, 16.0f, 8.0f, 24.0f, 24.0f, 6.0f,
-                     nvgRGBA(14, 165, 233, 38), nvgRGBA(56, 189, 248, 76), 1.0f, true);
-  drawIcon(vg, IconId::Library, 21.0f, 13.0f, 14.0f, nvgRGBA(125, 211, 252, 255), 2.0f);
+                     gfx.ui(14, 165, 233, 38), gfx.ui(56, 189, 248, 76), 1.0f, true);
+  drawIcon(vg, IconId::Library, 21.0f, 13.0f, 14.0f, gfx.ui(125, 211, 252, 255), 2.0f);
 
   nvgFontFace(vg, "display");
   nvgFontSize(vg, 14.0f);
   nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
-  nvgFillColor(vg, nvgRGBA(255, 255, 255, 255));
+  nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
   nvgText(vg, 48.0f, 20.0f, "CozyRead", nullptr);
 
   // Centered Circular Folder Ribbon (x = 152..660, width = 508)
@@ -988,21 +1009,21 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
 
       bool isCenter = (off == 0);
       int absOff = std::abs(off);
-      NVGcolor fillCol = isCenter ? nvgRGBA(14, 165, 233, static_cast<uint8_t>(51 * edgeMask))
+      NVGcolor fillCol = isCenter ? gfx.ui(14, 165, 233, static_cast<uint8_t>(51 * edgeMask))
                                   : nvgRGBA(0, 0, 0, 0);
-      NVGcolor ringCol = isCenter ? nvgRGBA(56, 189, 248, static_cast<uint8_t>(128 * edgeMask))
+      NVGcolor ringCol = isCenter ? gfx.ui(56, 189, 248, static_cast<uint8_t>(128 * edgeMask))
                                   : nvgRGBA(0, 0, 0, 0);
       if (isCenter) {
         Gfx::drawFlushRect(vg, bx, 8.5f, bw, 23.0f, 6.0f, fillCol, ringCol, 1.0f, true);
       }
 
-      NVGcolor txtCol = isCenter
-                            ? nvgRGBA(0xba, 0xe6, 0xfd, static_cast<uint8_t>(255 * edgeMask))
-                            : absOff == 1
-                                ? nvgRGBA(0xcb, 0xd5, 0xe1, static_cast<uint8_t>(230 * edgeMask))
-                                : absOff == 2
-                                    ? nvgRGBA(0x94, 0xa3, 0xb8, static_cast<uint8_t>(191 * edgeMask))
-                                    : nvgRGBA(0x94, 0xa3, 0xb8, static_cast<uint8_t>(128 * edgeMask));
+      NVGcolor txtCol = gfx.ui(isCenter
+                                   ? nvgRGBA(0xba, 0xe6, 0xfd, static_cast<uint8_t>(255 * edgeMask))
+                                   : absOff == 1
+                                       ? nvgRGBA(0xcb, 0xd5, 0xe1, static_cast<uint8_t>(230 * edgeMask))
+                                       : absOff == 2
+                                           ? nvgRGBA(0x94, 0xa3, 0xb8, static_cast<uint8_t>(191 * edgeMask))
+                                           : nvgRGBA(0x94, 0xa3, 0xb8, static_cast<uint8_t>(128 * edgeMask)));
       nvgFontFace(vg, "sans-medium");
       nvgFontSize(vg, 10.5f);
       nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
@@ -1033,11 +1054,11 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
   }
 
   // Right status block: sound + clock + battery
-  drawBatteryBadge(vg, 796.0f, 20.0f, ctx.battery, ctx.timeSec);
+  drawBatteryBadge(gfx, vg, 796.0f, 20.0f, ctx.battery, ctx.timeSec);
   nvgFontFace(vg, "mono");
   nvgFontSize(vg, 11.0f);
   nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
-  nvgFillColor(vg, nvgRGBA(0xe2, 0xe8, 0xf0, 255));
+  nvgFillColor(vg, gfx.ui(0xe2, 0xe8, 0xf0, 255));
   float batMeasure = 42.0f; // approx icon + 88% width + gap 12
   {
     char bbuf[16];
@@ -1056,7 +1077,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
            clockRight - clockW - 12.0f - 14.0f,
            13.0f,
            14.0f,
-           ctx.settings.sfxEnabled ? nvgRGBA(125, 211, 252, 255) : nvgRGBA(100, 116, 139, 255),
+           gfx.ui(ctx.settings.sfxEnabled ? nvgRGBA(125, 211, 252, 255) : nvgRGBA(100, 116, 139, 255)),
            2.0f);
 
   // 3c. COMPACT VIEW SWITCHER BAR (y = 48 .. 72)
@@ -1087,25 +1108,25 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
   // Left & Right Chevron circles (24x24, gap-2 = 8px)
   nvgBeginPath(vg);
   nvgCircle(vg, barLeft - 8.0f - 12.0f, barY + 12.0f, 12.0f);
-  nvgFillColor(vg, nvgRGBA(255, 255, 255, 20));
+  nvgFillColor(vg, gfx.ui(255, 255, 255, 20));
   nvgFill(vg);
-  drawIcon(vg, IconId::ChevronLeft, barLeft - 8.0f - 19.0f, barY + 5.0f, 14.0f, nvgRGBA(203, 213, 225, 255));
+  drawIcon(vg, IconId::ChevronLeft, barLeft - 8.0f - 19.0f, barY + 5.0f, 14.0f, gfx.ui(203, 213, 225, 255));
 
   nvgBeginPath(vg);
   nvgCircle(vg, barLeft + totalInnerW + 8.0f + 12.0f, barY + 12.0f, 12.0f);
-  nvgFillColor(vg, nvgRGBA(255, 255, 255, 20));
+  nvgFillColor(vg, gfx.ui(255, 255, 255, 20));
   nvgFill(vg);
-  drawIcon(vg, IconId::ChevronRight, barLeft + totalInnerW + 8.0f + 5.0f, barY + 5.0f, 14.0f, nvgRGBA(203, 213, 225, 255));
+  drawIcon(vg, IconId::ChevronRight, barLeft + totalInnerW + 8.0f + 5.0f, barY + 5.0f, 14.0f, gfx.ui(203, 213, 225, 255));
 
   Gfx::drawFlushRect(vg, barLeft, barY, totalInnerW, 26.0f, 8.0f,
-                     nvgRGBA(255, 255, 255, 15), nvgRGBA(255, 255, 255, 26), 1.0f, true);
+                     gfx.ui(255, 255, 255, 15), gfx.ui(255, 255, 255, 26), 1.0f, true);
 
   float bx = barLeft + 2.0f;
   for (int i = 0; i < 8; ++i) {
     float t = anim_.modeExpand[i];
     bool isAct = (i == static_cast<int>(ctx.viewMode));
     if (isAct || t > 0.02f) {
-      NVGcolor bg = nvgRGBA(14, 165, 233, static_cast<uint8_t>(255 * t));
+      NVGcolor bg = gfx.ui(14, 165, 233, static_cast<uint8_t>(255 * t));
       if (bg.a > 0.01f) {
         nvgBeginPath(vg);
         nvgRoundedRect(vg, bx, barY + 2.0f, pillItemW[i], 22.0f, 6.0f);
@@ -1114,7 +1135,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       }
     }
     float pxSide = 8.0f + 2.0f * t;
-    NVGcolor icCol = isAct ? nvgRGBA(2, 6, 23, 255) : nvgRGBA(203, 213, 225, 191);
+    NVGcolor icCol = gfx.ui(isAct ? nvgRGBA(2, 6, 23, 255) : nvgRGBA(203, 213, 225, 191));
     drawIcon(vg, vIcons[i], bx + pxSide, barY + 6.0f, 14.0f, icCol, 2.0f);
 
     if (t > 0.05f) {
@@ -1123,7 +1144,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       nvgFontFace(vg, "sans-semi");
       nvgFontSize(vg, 10.0f);
       nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
-      nvgFillColor(vg, nvgRGBA(2, 6, 23, static_cast<uint8_t>(255 * t)));
+      nvgFillColor(vg, gfx.ui(2, 6, 23, static_cast<uint8_t>(255 * t)));
       nvgText(vg, bx + pxSide + 18.0f, barY + 13.0f, vModes[i].shortLabel, nullptr);
       nvgRestore(vg);
     }
@@ -1136,12 +1157,12 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
     float capY = mainBottom;
     nvgBeginPath(vg);
     nvgRect(vg, 0, capY, LOGICAL_W, captionH);
-    nvgFillColor(vg, nvgRGBA(0x0b, 0x0f, 0x17, 242));
+    nvgFillColor(vg, gfx.ui(0x0b, 0x0f, 0x17, 242));
     nvgFill(vg);
     nvgBeginPath(vg);
     nvgMoveTo(vg, 0, capY + 0.5f);
     nvgLineTo(vg, LOGICAL_W, capY + 0.5f);
-    nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 26));
+    nvgStrokeColor(vg, gfx.ui(255, 255, 255, 26));
     nvgStrokeWidth(vg, 1.0f);
     nvgStroke(vg);
 
@@ -1155,7 +1176,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
     nvgFontFace(vg, "mono");
     nvgFontSize(vg, 11.0f);
     nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
-    nvgFillColor(vg, nvgRGBA(203, 213, 225, 255));
+    nvgFillColor(vg, gfx.ui(203, 213, 225, 255));
     nvgText(vg, LOGICAL_W - 20.0f, capY + captionH * 0.5f, rightStr, nullptr);
 
     float rb[4];
@@ -1176,7 +1197,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
 
     float availTitleAuthor = std::max(80.0f, maxLeftW - folderW - 28.0f);
     nvgFontFace(vg, "sans-semi");
-    nvgFillColor(vg, nvgRGBA(255, 255, 255, 255));
+    nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
     std::string titleCut = Gfx::truncateEllipsis(vg, activeBook->title, availTitleAuthor * 0.62f);
     nvgText(vg, lx, cyCap, titleCut.c_str(), nullptr);
     float tb[4];
@@ -1184,23 +1205,23 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
     lx += (tb[2] - tb[0]) + 8.0f;
 
     nvgFontFace(vg, "sans");
-    nvgFillColor(vg, nvgRGBA(100, 116, 139, 255));
+    nvgFillColor(vg, gfx.ui(100, 116, 139, 255));
     nvgText(vg, lx, cyCap, "·", nullptr);
     lx += 11.0f;
 
     float remForAuthor = std::max(30.0f, (20.0f + availTitleAuthor) - lx);
-    nvgFillColor(vg, nvgRGBA(203, 213, 225, 255));
+    nvgFillColor(vg, gfx.ui(203, 213, 225, 255));
     std::string authCut = Gfx::truncateEllipsis(vg, activeBook->author, remForAuthor);
     nvgText(vg, lx, cyCap, authCut.c_str(), nullptr);
     float ab[4];
     nvgTextBounds(vg, 0, 0, authCut.c_str(), nullptr, ab);
     lx += (ab[2] - ab[0]) + 8.0f;
 
-    nvgFillColor(vg, nvgRGBA(100, 116, 139, 255));
+    nvgFillColor(vg, gfx.ui(100, 116, 139, 255));
     nvgText(vg, lx, cyCap, "·", nullptr);
     lx += 11.0f;
 
-    nvgFillColor(vg, nvgRGBA(125, 211, 252, 230));
+    nvgFillColor(vg, gfx.ui(125, 211, 252, 230));
     nvgText(vg, lx, cyCap, activeBook->folderName.c_str(), nullptr);
   }
 
@@ -1209,12 +1230,12 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
     float fy = LOGICAL_H - footerH;
     nvgBeginPath(vg);
     nvgRect(vg, 0, fy, LOGICAL_W, footerH);
-    nvgFillColor(vg, nvgRGBA(0, 0, 0, 140));
+    nvgFillColor(vg, gfx.ui(0, 0, 0, 140));
     nvgFill(vg);
     nvgBeginPath(vg);
     nvgMoveTo(vg, 0, fy + 0.5f);
     nvgLineTo(vg, LOGICAL_W, fy + 0.5f);
-    nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 15));
+    nvgStrokeColor(vg, gfx.ui(255, 255, 255, 15));
     nvgStrokeWidth(vg, 1.0f);
     nvgStroke(vg);
 
@@ -1226,12 +1247,12 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       nvgFontFace(vg, "mono-semi");
       nvgFontSize(vg, 10.0f);
       nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
-      nvgFillColor(vg, keyCol);
+      nvgFillColor(vg, gfx.ui(keyCol));
       nvgText(vg, hx, cyF, key, nullptr);
       float kb[4];
       nvgTextBounds(vg, 0, 0, key, nullptr, kb);
       float kw = kb[2] - kb[0];
-      drawIcon(vg, ic, hx + kw + 4.0f, cyF - icSz * 0.5f, icSz, icCol, 2.0f);
+      drawIcon(vg, ic, hx + kw + 4.0f, cyF - icSz * 0.5f, icSz, gfx.ui(icCol), 2.0f);
       return hx + kw + 4.0f + icSz + 12.0f;
     };
 
@@ -1247,11 +1268,11 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
     // Right side: [Start] + Settings, [Select] + Power
     float rx = LOGICAL_W - 16.0f;
     auto drawHintRight = [&](const char* key, IconId ic, NVGcolor icCol) {
-      drawIcon(vg, ic, rx - 14.0f, cyF - 7.0f, 14.0f, icCol, 2.0f);
+      drawIcon(vg, ic, rx - 14.0f, cyF - 7.0f, 14.0f, gfx.ui(icCol), 2.0f);
       nvgFontFace(vg, "mono-semi");
       nvgFontSize(vg, 10.0f);
       nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
-      nvgFillColor(vg, nvgRGBA(203, 213, 225, 191));
+      nvgFillColor(vg, gfx.ui(203, 213, 225, 191));
       nvgText(vg, rx - 18.0f, cyF, key, nullptr);
       float kb[4];
       nvgTextBounds(vg, 0, 0, key, nullptr, kb);
@@ -1273,9 +1294,9 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
     float tx = LOGICAL_W - 16.0f - tw;
     float ty = MAIN_Y + 12.0f;
     Gfx::drawFlushRect(vg, tx, ty, tw, th, 8.0f,
-                       nvgRGBA(2, 6, 23, 178), nvgRGBA(56, 189, 248, 89), 1.0f, true);
+                       gfx.ui(2, 6, 23, 178), gfx.ui(56, 189, 248, 89), 1.0f, true);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
-    nvgFillColor(vg, nvgRGBA(224, 242, 254, 255));
+    nvgFillColor(vg, gfx.ui(224, 242, 254, 255));
     nvgText(vg, tx + 12.0f, ty + th * 0.5f, ctx.toastText.c_str(), nullptr);
   }
 

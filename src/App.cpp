@@ -46,6 +46,13 @@ constexpr ReaderTheme kReaderThemes[5] = {
 constexpr int kRotations[4] = {0, 90, 180, 270};
 constexpr float kZoomLevels[5] = {1.0f, 1.25f, 1.5f, 2.0f, 3.0f};
 
+int anchorSpreadPage(int idx, int total, bool twoPageSpread) {
+  int maxPage = std::max(0, total - 1);
+  int clamped = std::clamp(idx, 0, maxPage);
+  if (!twoPageSpread || clamped <= 0) return clamped;
+  return ((clamped - 1) / 2) * 2 + 1;
+}
+
 } // namespace
 
 App::~App() {
@@ -405,8 +412,14 @@ void App::openBook(BookItem& book, bool silent, bool preserveHud) {
 
   book.hasOpened = true;
   book.lastOpenedAt = nowEpochMs();
-  if (book.totalPages > 0) {
-    book.currentPage = std::clamp(book.currentPage, 0, std::max(0, static_cast<int>(book.pages.size()) - 1));
+  if (!book.pages.empty()) {
+    book.currentPage = anchorSpreadPage(book.currentPage,
+                                        static_cast<int>(book.pages.size()),
+                                        settings_.twoPageSpread);
+  } else if (book.totalPages > 0) {
+    book.currentPage = anchorSpreadPage(book.currentPage,
+                                        book.totalPages,
+                                        settings_.twoPageSpread);
   }
 
   if (!silent) {
@@ -480,9 +493,32 @@ void App::restartBookFromBeginning(BookItem& book) {
 void App::turnPage(bool next) {
   BookItem* ab = findBookById(activeBookId_);
   if (!ab) return;
-  int maxPage = std::max(0, static_cast<int>(ab->pages.size()) - 1);
-  int nextPage = next ? std::min(maxPage, ab->currentPage + 1)
-                      : std::max(0, ab->currentPage - 1);
+  int total = static_cast<int>(ab->pages.size());
+  int maxPage = std::max(0, total - 1);
+  int cur = anchorSpreadPage(ab->currentPage, total, settings_.twoPageSpread);
+  int nextPage = cur;
+
+  if (settings_.twoPageSpread && total > 1) {
+    if (next) {
+      if (cur == 0) {
+        nextPage = 1;
+      } else {
+        int candidate = cur + 2;
+        nextPage = (candidate < total) ? candidate : cur;
+      }
+    } else {
+      if (cur == 0) {
+        nextPage = 0;
+      } else if (cur == 1) {
+        nextPage = 0;
+      } else {
+        nextPage = std::max(1, cur - 2);
+      }
+    }
+  } else {
+    nextPage = next ? std::min(maxPage, ab->currentPage + 1)
+                    : std::max(0, ab->currentPage - 1);
+  }
 
   if (nextPage == ab->currentPage) {
     showToast(next ? "Đã tới trang cuối" : "Đang ở trang đầu");
@@ -507,8 +543,8 @@ void App::turnPage(bool next) {
 void App::jumpToPage(int pageIdx, const std::string& customToast) {
   BookItem* ab = findBookById(activeBookId_);
   if (!ab) return;
-  int maxPage = std::max(0, static_cast<int>(ab->pages.size()) - 1);
-  int clamped = std::clamp(pageIdx, 0, maxPage);
+  int total = static_cast<int>(ab->pages.size());
+  int clamped = anchorSpreadPage(pageIdx, total, settings_.twoPageSpread);
   if (clamped != ab->currentPage) {
     bool isNext = clamped >= ab->currentPage;
     sfx_.playPageTurn(isNext);
@@ -599,21 +635,42 @@ void App::scrubByPercent(bool forward) {
   if (!ab) return;
   int total = std::max(1, static_cast<int>(ab->pages.size()));
   int stepPages = std::max(1, static_cast<int>(std::llround(total * 0.1)));
-  int target = forward ? std::min(total - 1, ab->currentPage + stepPages)
-                       : std::max(0, ab->currentPage - stepPages);
-  int pct = static_cast<int>(std::llround(((target + 1) / static_cast<double>(total)) * 100.0));
+  int targetRaw = forward ? std::min(total - 1, ab->currentPage + stepPages)
+                          : std::max(0, ab->currentPage - stepPages);
+  int target = anchorSpreadPage(targetRaw, total, settings_.twoPageSpread);
+  if (settings_.twoPageSpread && target == ab->currentPage && targetRaw != ab->currentPage) {
+    if (forward && ab->currentPage > 0 && ab->currentPage + 2 < total) {
+      target = ab->currentPage + 2;
+    } else if (!forward && ab->currentPage == 1) {
+      target = 0;
+    } else if (!forward && ab->currentPage > 1) {
+      target = std::max(1, ab->currentPage - 2);
+    }
+  }
+  int endPage = (settings_.twoPageSpread && target > 0 && target + 1 < total) ? (target + 1) : target;
+  int pct = static_cast<int>(std::llround(((endPage + 1) / static_cast<double>(total)) * 100.0));
+  std::string pageLabel = (endPage > target)
+                              ? (std::to_string(target + 1) + "-" + std::to_string(endPage + 1))
+                              : std::to_string(target + 1);
   jumpToPage(target, "Tua nhanh: " + std::to_string(pct) + "% (Trang " +
-                         std::to_string(target + 1) + "/" + std::to_string(total) + ")");
+                         pageLabel + "/" + std::to_string(total) + ")");
 }
 
 void App::toggleBookmark() {
   BookItem* ab = findBookById(activeBookId_);
   if (!ab) return;
   sfx_.playBookmark();
+  bool twoUp = settings_.twoPageSpread && ab->currentPage > 0 &&
+               (ab->currentPage + 1 < static_cast<int>(ab->pages.size()));
   auto it = std::find(ab->bookmarks.begin(), ab->bookmarks.end(), ab->currentPage);
-  bool exists = (it != ab->bookmarks.end());
-  if (exists) {
-    ab->bookmarks.erase(it);
+  auto it2 = twoUp ? std::find(ab->bookmarks.begin(), ab->bookmarks.end(), ab->currentPage + 1)
+                   : ab->bookmarks.end();
+  if (it != ab->bookmarks.end() || it2 != ab->bookmarks.end()) {
+    if (it != ab->bookmarks.end()) ab->bookmarks.erase(it);
+    if (twoUp) {
+      ab->bookmarks.erase(std::remove(ab->bookmarks.begin(), ab->bookmarks.end(), ab->currentPage + 1),
+                          ab->bookmarks.end());
+    }
     showToast("Đã gỡ đánh dấu trang");
   } else {
     ab->bookmarks.push_back(ab->currentPage);
@@ -640,11 +697,21 @@ void App::removeBookmarkPage(int pageIdx) {
 void App::toggleTwoPageLayout() {
   sfx_.playToggle();
   bool nextTwoPage = !settings_.twoPageSpread;
-  bool isPortrait = (settings_.rotation == 90 || settings_.rotation == 270);
   settings_.twoPageSpread = nextTwoPage;
-  showToast(nextTwoPage
-                ? (isPortrait ? "Bố cục: 2 Trang (hiện khi xoay ngang)" : "Bố cục: 2 Trang")
-                : "Bố cục: 1 Trang");
+  if (nextTwoPage) {
+    if (BookItem* ab = findBookById(activeBookId_)) {
+      int total = static_cast<int>(ab->pages.size());
+      if (total > 1) {
+        int snapped = anchorSpreadPage(ab->currentPage, total, true);
+        if (snapped != ab->currentPage) {
+          ab->currentPage = snapped;
+          panX_ = 0.0f;
+          panY_ = 0.0f;
+        }
+      }
+    }
+  }
+  showToast(nextTwoPage ? "Bố cục: 2 Trang" : "Bố cục: 1 Trang");
   readerView_.invalidateSpreadCache();
   markDirtySave();
 }
@@ -1122,10 +1189,10 @@ void App::handleButton(HandheldButton rawBtn) {
     } else if (settingsTab_ == SettingsTab::General) {
       if (rawBtn == HandheldButton::UP) {
         sfx_.playHover();
-        settingsRow_ = (settingsRow_ + 5) % 6;
+        settingsRow_ = (settingsRow_ + 7) % 8;
       } else if (rawBtn == HandheldButton::DOWN) {
         sfx_.playHover();
-        settingsRow_ = (settingsRow_ + 1) % 6;
+        settingsRow_ = (settingsRow_ + 1) % 8;
       } else if (rawBtn == HandheldButton::LEFT || rawBtn == HandheldButton::RIGHT ||
                  rawBtn == HandheldButton::A) {
         int delta = (rawBtn == HandheldButton::LEFT) ? -1 : 1;
@@ -1155,9 +1222,17 @@ void App::handleButton(HandheldButton rawBtn) {
           markDirtySave();
         } else if (settingsRow_ == 4) {
           sfx_.playToggle();
+          settings_.uiBrightness = std::clamp(settings_.uiBrightness + delta * 5, 60, 160);
+          markDirtySave();
+        } else if (settingsRow_ == 5) {
+          sfx_.playToggle();
+          settings_.uiTone = std::clamp(settings_.uiTone + delta * 5, -50, 50);
+          markDirtySave();
+        } else if (settingsRow_ == 6) {
+          sfx_.playToggle();
           settings_.showHints = !settings_.showHints;
           markDirtySave();
-        } else if (settingsRow_ == 5 && rawBtn == HandheldButton::A) {
+        } else if (settingsRow_ == 7 && rawBtn == HandheldButton::A) {
           startRescan();
         }
       }
@@ -1370,16 +1445,12 @@ void App::update(float dt) {
     if (pendingTrigElapsed_ >= 0.115f) {
       pendingTrigActive_ = false;
       HandheldButton fired = pendingTrigBtn_;
-      if (BookItem* ab = findBookById(activeBookId_)) {
-        if (fired == HandheldButton::R2) {
-          int target = std::min(std::max(0, static_cast<int>(ab->pages.size()) - 1), ab->currentPage + 5);
-          jumpToPage(target, "Tua nhanh +5 trang (" + std::to_string(target + 1) + "/" +
-                                 std::to_string(ab->totalPages) + ")");
-        } else {
-          int target = std::max(0, ab->currentPage - 5);
-          jumpToPage(target, "Lùi nhanh -5 trang (" + std::to_string(target + 1) + "/" +
-                                 std::to_string(ab->totalPages) + ")");
-        }
+      if (!activeBookId_.empty()) {
+        int delta = (fired == HandheldButton::R2) ? 5 : -5;
+        settings_.brightness = std::clamp(settings_.brightness + delta, 20, 100);
+        sfx_.playToggle();
+        showToast("Độ sáng: " + std::to_string(settings_.brightness) + "%");
+        markDirtySave();
       }
     }
   }
@@ -1477,8 +1548,10 @@ void App::update(float dt) {
 }
 
 void App::render() {
+  gfx_.setUiDisplayAdjust(settings_.uiBrightness, settings_.uiTone);
   glViewport(0, 0, gfx_.fbWidth(), gfx_.fbHeight());
-  glClearColor(0.016f, 0.024f, 0.043f, 1.0f);
+  NVGcolor bgClr = gfx_.ui(4, 6, 11, 255);
+  glClearColor(bgClr.r, bgClr.g, bgClr.b, 1.0f);
   glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 
   if (const BookItem* ab = findBookById(activeBookId_)) {
