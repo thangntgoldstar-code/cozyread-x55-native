@@ -242,10 +242,14 @@ void LibraryView::update(float dt, const LibraryRenderContext& ctx) {
   // Ambient wash color interpolation (700ms)
   if (count > 0) {
     const BookItem& ab = ctx.filteredBooks[safeIdx];
-    anim_.ambR = smoothExpDecay(anim_.ambR, static_cast<float>(ab.ambientColor.r), 5.0f, dt);
-    anim_.ambG = smoothExpDecay(anim_.ambG, static_cast<float>(ab.ambientColor.g), 5.0f, dt);
-    anim_.ambB = smoothExpDecay(anim_.ambB, static_cast<float>(ab.ambientColor.b), 5.0f, dt);
-    anim_.ambA = smoothExpDecay(anim_.ambA, static_cast<float>(ab.ambientColor.a), 5.0f, dt);
+    const ColorRGBA& targetAmb =
+        (ctx.settings.libraryCoverAmbient && ab.hasThumbAmbient)
+            ? ab.thumbAmbientColor
+            : ab.ambientColor;
+    anim_.ambR = smoothExpDecay(anim_.ambR, static_cast<float>(targetAmb.r), 5.0f, dt);
+    anim_.ambG = smoothExpDecay(anim_.ambG, static_cast<float>(targetAmb.g), 5.0f, dt);
+    anim_.ambB = smoothExpDecay(anim_.ambB, static_cast<float>(targetAmb.b), 5.0f, dt);
+    anim_.ambA = smoothExpDecay(anim_.ambA, static_cast<float>(targetAmb.a), 5.0f, dt);
   }
 }
 

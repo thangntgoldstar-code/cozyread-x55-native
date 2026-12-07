@@ -82,9 +82,12 @@ private:
                     int oldImg,
                     int newImg);
 
+  int ensureSepiaPaperTexture(NVGcontext* vg);
+
   NVGLUframebuffer* curFbo_ = nullptr;
   int curFboW_ = 0, curFboH_ = 0;
   std::string curCacheSig_;
+  int sepiaPaperImg_ = 0;
 
   NVGLUframebuffer* oldFbo_ = nullptr;
   int oldFboW_ = 0, oldFboH_ = 0;

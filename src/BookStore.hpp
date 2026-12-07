@@ -18,6 +18,8 @@ struct DecodedImage {
   int width = 0;
   int height = 0;
   std::vector<uint8_t> rgba;
+  ColorRGBA dominantColor{56, 189, 248, 84};
+  bool hasDominantColor = false;
   bool ok = false;
 };
 
@@ -67,6 +69,8 @@ public:
     std::string title;
     std::string author;
     std::string coverImagePath;
+    ColorRGBA thumbAmbientColor{56, 189, 248, 84};
+    bool hasThumbAmbient = false;
     PdfMetaDetails pdfMeta;
     std::vector<PdfOutlineItem> pdfChapters;
   };
@@ -110,7 +114,12 @@ private:
 
   void workerLoop();
   std::vector<BookItem> scanBooksDirectory(const std::vector<BookItem>& prevCache);
-  void writeThumbFile(const std::string& bookId, const uint8_t* data, size_t len, std::string& outPath);
+  void writeThumbFile(const std::string& bookId,
+                      const uint8_t* data,
+                      size_t len,
+                      std::string& outPath,
+                      ColorRGBA* outAmbient = nullptr,
+                      bool* outHasAmbient = nullptr);
 
   std::string portDir_;
   std::string booksDir_;

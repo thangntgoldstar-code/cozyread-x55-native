@@ -697,7 +697,7 @@ void ModalsRenderer::renderSettingsModal(Gfx& gfx,
                                          float& outCopyMaxScrollY,
                                          float timeSec) {
   NVGcontext* vg = gfx.vg();
-  float targetBodyH = (activeTab == SettingsTab::General) ? 342.0f
+  float targetBodyH = (activeTab == SettingsTab::General) ? 338.0f
                       : (activeTab == SettingsTab::About) ? 248.0f
                       : (guideSubTab == GuideSubTab::Keys) ? 248.0f
                                                            : 304.0f;
@@ -793,20 +793,20 @@ void ModalsRenderer::renderSettingsModal(Gfx& gfx,
                          act ? 1.0f : 0.0f, true);
     };
 
-    // Row 0: SFX Enable (h=42)
-    drawRowBox(0, 42.0f);
-    drawIcon(vg, settings.sfxEnabled ? IconId::Volume2 : IconId::VolumeX, ix + 12.0f, ry + 13.0f, 16.0f,
+    // Row 0: SFX Enable (h=39)
+    drawRowBox(0, 39.0f);
+    drawIcon(vg, settings.sfxEnabled ? IconId::Volume2 : IconId::VolumeX, ix + 12.0f, ry + 11.5f, 16.0f,
              settings.sfxEnabled ? gfx.ui(125, 211, 252, 255) : gfx.ui(100, 116, 139, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 12.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
     nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
-    nvgText(vg, ix + 36.0f, ry + 7.0f, "Âm thanh hiệu ứng (SFX)", nullptr);
+    nvgText(vg, ix + 36.0f, ry + 6.0f, "Âm thanh hiệu ứng (SFX)", nullptr);
     nvgFontFace(vg, "sans");
     nvgFontSize(vg, 10.0f);
     nvgFillColor(vg, gfx.ui(148, 163, 184, 255));
-    nvgText(vg, ix + 36.0f, ry + 23.0f, "Tiếng chọn sách, lật trang, gập sách, đánh dấu", nullptr);
-    Gfx::drawFlushRect(vg, ix + innerW - 86.0f, ry + 8.0f, 74.0f, 26.0f, 6.0f,
+    nvgText(vg, ix + 36.0f, ry + 21.5f, "Tiếng chọn sách, lật trang, gập sách, đánh dấu", nullptr);
+    Gfx::drawFlushRect(vg, ix + innerW - 86.0f, ry + 7.0f, 74.0f, 25.0f, 6.0f,
                        settings.sfxEnabled ? gfx.ui(16, 185, 129, 64) : gfx.ui(255, 255, 255, 26),
                        settings.sfxEnabled ? gfx.ui(52, 211, 153, 102) : nvgRGBA(0, 0, 0, 0),
                        settings.sfxEnabled ? 1.0f : 0.0f, true);
@@ -814,22 +814,22 @@ void ModalsRenderer::renderSettingsModal(Gfx& gfx,
     nvgFontSize(vg, 11.5f);
     nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, settings.sfxEnabled ? gfx.ui(167, 243, 208, 255) : gfx.ui(148, 163, 184, 255));
-    nvgText(vg, ix + innerW - 49.0f, ry + 21.0f, settings.sfxEnabled ? "Đang bật" : "Đã tắt", nullptr);
-    ry += 47.0f;
+    nvgText(vg, ix + innerW - 49.0f, ry + 19.5f, settings.sfxEnabled ? "Đang bật" : "Đã tắt", nullptr);
+    ry += 43.0f;
 
     constexpr float kSliderValueColW = 76.0f;
     constexpr float kSliderW = 148.0f;
     const float kSliderBarRight = ix + innerW - 12.0f - kSliderValueColW;
     const float kSliderBarX = kSliderBarRight - kSliderW;
 
-    // Row 1: SFX Volume (h=34)
-    drawRowBox(1, 34.0f);
-    drawIcon(vg, IconId::Volume1, ix + 12.0f, ry + 9.0f, 16.0f, gfx.ui(125, 211, 252, 255));
+    // Row 1: SFX Volume (h=31)
+    drawRowBox(1, 31.0f);
+    drawIcon(vg, IconId::Volume1, ix + 12.0f, ry + 7.5f, 16.0f, gfx.ui(125, 211, 252, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 12.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
-    nvgText(vg, ix + 36.0f, ry + 17.0f, "Âm lượng hiệu ứng", nullptr);
+    nvgText(vg, ix + 36.0f, ry + 15.5f, "Âm lượng hiệu ứng", nullptr);
     {
       int pct = static_cast<int>(std::round(settings.sfxVolume * 100.0f));
       char vStr[16];
@@ -838,33 +838,33 @@ void ModalsRenderer::renderSettingsModal(Gfx& gfx,
       nvgFontSize(vg, 11.0f);
       nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
       nvgFillColor(vg, gfx.ui(125, 211, 252, 255));
-      nvgText(vg, ix + innerW - 12.0f, ry + 17.0f, vStr, nullptr);
+      nvgText(vg, ix + innerW - 12.0f, ry + 15.5f, vStr, nullptr);
 
       nvgBeginPath(vg);
-      nvgRoundedRect(vg, kSliderBarX, ry + 14.5f, kSliderW, 5.0f, 2.5f);
+      nvgRoundedRect(vg, kSliderBarX, ry + 13.0f, kSliderW, 5.0f, 2.5f);
       nvgFillColor(vg, gfx.ui(255, 255, 255, 38));
       nvgFill(vg);
       if (settings.sfxVolume > 0.005f) {
         nvgBeginPath(vg);
-        nvgRoundedRect(vg, kSliderBarX, ry + 14.5f, kSliderW * settings.sfxVolume, 5.0f, 2.5f);
+        nvgRoundedRect(vg, kSliderBarX, ry + 13.0f, kSliderW * settings.sfxVolume, 5.0f, 2.5f);
         nvgFillColor(vg, gfx.ui(56, 189, 248, 255));
         nvgFill(vg);
       }
       nvgBeginPath(vg);
-      nvgCircle(vg, kSliderBarX + kSliderW * settings.sfxVolume, ry + 17.0f, 5.5f);
+      nvgCircle(vg, kSliderBarX + kSliderW * settings.sfxVolume, ry + 15.5f, 5.5f);
       nvgFillColor(vg, gfx.ui(56, 189, 248, 255));
       nvgFill(vg);
     }
-    ry += 39.0f;
+    ry += 35.0f;
 
-    // Row 2: Library View Mode (h=34)
-    drawRowBox(2, 34.0f);
-    drawIcon(vg, IconId::LayoutGrid, ix + 12.0f, ry + 9.0f, 16.0f, gfx.ui(165, 180, 252, 255));
+    // Row 2: Library View Mode (h=31)
+    drawRowBox(2, 31.0f);
+    drawIcon(vg, IconId::LayoutGrid, ix + 12.0f, ry + 7.5f, 16.0f, gfx.ui(165, 180, 252, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 12.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
-    nvgText(vg, ix + 36.0f, ry + 17.0f, "Kiểu giao diện Thư viện", nullptr);
+    nvgText(vg, ix + 36.0f, ry + 15.5f, "Kiểu giao diện Thư viện", nullptr);
     {
       const char* lbl = getViewModes()[static_cast<int>(viewMode)].label;
       nvgFontFace(vg, "sans");
@@ -873,22 +873,22 @@ void ModalsRenderer::renderSettingsModal(Gfx& gfx,
       nvgTextBounds(vg, 0, 0, lbl, nullptr, tb);
       float boxW = std::clamp((tb[2] - tb[0]) + 24.0f, 118.0f, kSliderBarRight - kSliderBarX + kSliderValueColW);
       float boxX = ix + innerW - 12.0f - boxW;
-      Gfx::drawFlushRect(vg, boxX, ry + 5.0f, boxW, 24.0f, 4.0f,
+      Gfx::drawFlushRect(vg, boxX, ry + 4.0f, boxW, 23.0f, 4.0f,
                          gfx.ui(30, 41, 59, 255), gfx.ui(255, 255, 255, 38), 1.0f, true);
       nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
       nvgFillColor(vg, gfx.ui(186, 230, 253, 255));
-      nvgText(vg, boxX + boxW * 0.5f, ry + 17.0f, lbl, nullptr);
+      nvgText(vg, boxX + boxW * 0.5f, ry + 15.5f, lbl, nullptr);
     }
-    ry += 39.0f;
+    ry += 35.0f;
 
-    // Row 3: Sort Order (h=34)
-    drawRowBox(3, 34.0f);
-    drawIcon(vg, IconId::ArrowUpDown, ix + 12.0f, ry + 9.0f, 16.0f, gfx.ui(110, 231, 183, 255));
+    // Row 3: Sort Order (h=31)
+    drawRowBox(3, 31.0f);
+    drawIcon(vg, IconId::ArrowUpDown, ix + 12.0f, ry + 7.5f, 16.0f, gfx.ui(110, 231, 183, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 12.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
-    nvgText(vg, ix + 36.0f, ry + 17.0f, "Sắp xếp sách trong thư mục", nullptr);
+    nvgText(vg, ix + 36.0f, ry + 15.5f, "Sắp xếp sách trong thư mục", nullptr);
     {
       const char* lbl = getSortModes()[static_cast<int>(settings.sortBy)].label;
       nvgFontFace(vg, "sans");
@@ -897,23 +897,49 @@ void ModalsRenderer::renderSettingsModal(Gfx& gfx,
       nvgTextBounds(vg, 0, 0, lbl, nullptr, tb);
       float boxW = std::clamp((tb[2] - tb[0]) + 24.0f, 136.0f, 236.0f);
       float boxX = ix + innerW - 12.0f - boxW;
-      Gfx::drawFlushRect(vg, boxX, ry + 5.0f, boxW, 24.0f, 4.0f,
+      Gfx::drawFlushRect(vg, boxX, ry + 4.0f, boxW, 23.0f, 4.0f,
                          gfx.ui(30, 41, 59, 255), gfx.ui(255, 255, 255, 38), 1.0f, true);
       nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
       nvgFillColor(vg, gfx.ui(167, 243, 208, 255));
       std::string cut = Gfx::truncateEllipsis(vg, lbl, boxW - 18.0f);
-      nvgText(vg, boxX + boxW * 0.5f, ry + 17.0f, cut.c_str(), nullptr);
+      nvgText(vg, boxX + boxW * 0.5f, ry + 15.5f, cut.c_str(), nullptr);
     }
-    ry += 39.0f;
+    ry += 35.0f;
 
-    // Row 4: UI Brightness (h=34) — affects all UI chrome, never book covers
-    drawRowBox(4, 34.0f);
-    drawIcon(vg, IconId::Sun, ix + 12.0f, ry + 9.0f, 16.0f, gfx.ui(125, 211, 252, 255));
+    // Row 4: Library Background Color Source (h=31)
+    drawRowBox(4, 31.0f);
+    drawIcon(vg, IconId::Palette, ix + 12.0f, ry + 7.5f, 16.0f, gfx.ui(196, 181, 253, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 12.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
-    nvgText(vg, ix + 36.0f, ry + 17.0f, "Độ sáng giao diện", nullptr);
+    nvgText(vg, ix + 36.0f, ry + 15.5f, "Màu nền Thư viện", nullptr);
+    {
+      const char* lbl = settings.libraryCoverAmbient ? "Theo bìa sách" : "Mặc định";
+      nvgFontFace(vg, "sans-medium");
+      nvgFontSize(vg, 11.5f);
+      float tb[4];
+      nvgTextBounds(vg, 0, 0, lbl, nullptr, tb);
+      float boxW = std::clamp((tb[2] - tb[0]) + 24.0f, 108.0f, 160.0f);
+      float boxX = ix + innerW - 12.0f - boxW;
+      Gfx::drawFlushRect(vg, boxX, ry + 4.0f, boxW, 23.0f, 6.0f,
+                         settings.libraryCoverAmbient ? gfx.ui(139, 92, 246, 56) : gfx.ui(30, 41, 59, 255),
+                         settings.libraryCoverAmbient ? gfx.ui(167, 139, 250, 128) : gfx.ui(255, 255, 255, 38),
+                         1.0f, true);
+      nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, settings.libraryCoverAmbient ? gfx.ui(221, 214, 254, 255) : gfx.ui(203, 213, 225, 255));
+      nvgText(vg, boxX + boxW * 0.5f, ry + 15.5f, lbl, nullptr);
+    }
+    ry += 35.0f;
+
+    // Row 5: UI Brightness (h=31) — affects all UI chrome, never book covers
+    drawRowBox(5, 31.0f);
+    drawIcon(vg, IconId::Sun, ix + 12.0f, ry + 7.5f, 16.0f, gfx.ui(125, 211, 252, 255));
+    nvgFontFace(vg, "sans-medium");
+    nvgFontSize(vg, 12.0f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
+    nvgText(vg, ix + 36.0f, ry + 15.5f, "Độ sáng giao diện", nullptr);
     {
       int uiBr = std::clamp(settings.uiBrightness, 60, 160);
       float tBr = static_cast<float>(uiBr - 60) / 100.0f;
@@ -923,33 +949,33 @@ void ModalsRenderer::renderSettingsModal(Gfx& gfx,
       nvgFontSize(vg, 11.0f);
       nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
       nvgFillColor(vg, gfx.ui(125, 211, 252, 255));
-      nvgText(vg, ix + innerW - 12.0f, ry + 17.0f, bStr, nullptr);
+      nvgText(vg, ix + innerW - 12.0f, ry + 15.5f, bStr, nullptr);
 
       nvgBeginPath(vg);
-      nvgRoundedRect(vg, kSliderBarX, ry + 14.5f, kSliderW, 5.0f, 2.5f);
+      nvgRoundedRect(vg, kSliderBarX, ry + 13.0f, kSliderW, 5.0f, 2.5f);
       nvgFillColor(vg, gfx.ui(255, 255, 255, 38));
       nvgFill(vg);
       if (tBr > 0.005f) {
         nvgBeginPath(vg);
-        nvgRoundedRect(vg, kSliderBarX, ry + 14.5f, std::max(4.0f, kSliderW * tBr), 5.0f, 2.5f);
+        nvgRoundedRect(vg, kSliderBarX, ry + 13.0f, std::max(4.0f, kSliderW * tBr), 5.0f, 2.5f);
         nvgFillColor(vg, gfx.ui(56, 189, 248, 255));
         nvgFill(vg);
       }
       nvgBeginPath(vg);
-      nvgCircle(vg, kSliderBarX + kSliderW * tBr, ry + 17.0f, 5.5f);
+      nvgCircle(vg, kSliderBarX + kSliderW * tBr, ry + 15.5f, 5.5f);
       nvgFillColor(vg, gfx.ui(56, 189, 248, 255));
       nvgFill(vg);
     }
-    ry += 39.0f;
+    ry += 35.0f;
 
-    // Row 5: UI Color Tone (h=34) — -50 (cool) .. 0 (neutral) .. +50 (warm)
-    drawRowBox(5, 34.0f);
-    drawIcon(vg, IconId::Sunset, ix + 12.0f, ry + 9.0f, 16.0f, gfx.ui(252, 211, 77, 255));
+    // Row 6: UI Color Tone (h=31) — -50 (cool) .. 0 (neutral) .. +50 (warm)
+    drawRowBox(6, 31.0f);
+    drawIcon(vg, IconId::Sunset, ix + 12.0f, ry + 7.5f, 16.0f, gfx.ui(252, 211, 77, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 12.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
-    nvgText(vg, ix + 36.0f, ry + 17.0f, "Tông màu giao diện", nullptr);
+    nvgText(vg, ix + 36.0f, ry + 15.5f, "Tông màu giao diện", nullptr);
     {
       int tone = std::clamp(settings.uiTone, -50, 50);
       float tTone = static_cast<float>(tone + 50) / 100.0f;
@@ -964,84 +990,84 @@ void ModalsRenderer::renderSettingsModal(Gfx& gfx,
       nvgFontSize(vg, 11.0f);
       nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
       nvgFillColor(vg, toneCol);
-      nvgText(vg, ix + innerW - 12.0f, ry + 17.0f, tStr, nullptr);
+      nvgText(vg, ix + innerW - 12.0f, ry + 15.5f, tStr, nullptr);
 
       float midX = kSliderBarX + kSliderW * 0.5f;
       float knobX = kSliderBarX + kSliderW * tTone;
       nvgBeginPath(vg);
-      nvgRoundedRect(vg, kSliderBarX, ry + 14.5f, kSliderW, 5.0f, 2.5f);
+      nvgRoundedRect(vg, kSliderBarX, ry + 13.0f, kSliderW, 5.0f, 2.5f);
       nvgFillColor(vg, gfx.ui(255, 255, 255, 38));
       nvgFill(vg);
       if (tone != 0) {
         float fx = std::min(midX, knobX);
         float fw = std::max(3.0f, std::fabs(knobX - midX));
         nvgBeginPath(vg);
-        nvgRoundedRect(vg, fx, ry + 14.5f, fw, 5.0f, 2.5f);
+        nvgRoundedRect(vg, fx, ry + 13.0f, fw, 5.0f, 2.5f);
         nvgFillColor(vg, tone > 0 ? gfx.ui(251, 191, 36, 255) : gfx.ui(56, 189, 248, 255));
         nvgFill(vg);
       }
       nvgBeginPath(vg);
-      nvgRect(vg, midX - 0.5f, ry + 12.0f, 1.0f, 10.0f);
+      nvgRect(vg, midX - 0.5f, ry + 10.5f, 1.0f, 10.0f);
       nvgFillColor(vg, gfx.ui(255, 255, 255, 96));
       nvgFill(vg);
       nvgBeginPath(vg);
-      nvgCircle(vg, knobX, ry + 17.0f, 5.5f);
+      nvgCircle(vg, knobX, ry + 15.5f, 5.5f);
       nvgFillColor(vg, tone == 0 ? gfx.ui(226, 232, 240, 255) : toneCol);
       nvgFill(vg);
     }
-    ry += 39.0f;
+    ry += 35.0f;
 
-    // Row 6: Show Hints (h=34)
-    drawRowBox(6, 34.0f);
-    drawIcon(vg, settings.showHints ? IconId::Eye : IconId::EyeOff, ix + 12.0f, ry + 9.0f, 16.0f,
+    // Row 7: Show Hints (h=31)
+    drawRowBox(7, 31.0f);
+    drawIcon(vg, settings.showHints ? IconId::Eye : IconId::EyeOff, ix + 12.0f, ry + 7.5f, 16.0f,
              settings.showHints ? gfx.ui(103, 232, 249, 255) : gfx.ui(100, 116, 139, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 12.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
-    nvgText(vg, ix + 36.0f, ry + 17.0f, "Hiển thị thanh Gợi ý phím", nullptr);
-    Gfx::drawFlushRect(vg, ix + innerW - 86.0f, ry + 5.0f, 74.0f, 24.0f, 6.0f,
+    nvgText(vg, ix + 36.0f, ry + 15.5f, "Hiển thị thanh Gợi ý phím", nullptr);
+    Gfx::drawFlushRect(vg, ix + innerW - 86.0f, ry + 4.0f, 74.0f, 23.0f, 6.0f,
                        settings.showHints ? gfx.ui(16, 185, 129, 64) : gfx.ui(255, 255, 255, 26),
                        settings.showHints ? gfx.ui(52, 211, 153, 102) : nvgRGBA(0, 0, 0, 0),
                        settings.showHints ? 1.0f : 0.0f, true);
     nvgFontSize(vg, 11.5f);
     nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, settings.showHints ? gfx.ui(167, 243, 208, 255) : gfx.ui(148, 163, 184, 255));
-    nvgText(vg, ix + innerW - 49.0f, ry + 17.0f, settings.showHints ? "Hiển thị" : "Ẩn", nullptr);
-    ry += 39.0f;
+    nvgText(vg, ix + innerW - 49.0f, ry + 15.5f, settings.showHints ? "Hiển thị" : "Ẩn", nullptr);
+    ry += 35.0f;
 
-    // Row 7: Rescan Books (h=42)
-    drawRowBox(7, 42.0f);
-    drawIcon(vg, IconId::FolderSync, ix + 12.0f, ry + 13.0f, 16.0f, gfx.ui(252, 211, 77, 255));
+    // Row 8: Rescan Books (h=40)
+    drawRowBox(8, 40.0f);
+    drawIcon(vg, IconId::FolderSync, ix + 12.0f, ry + 12.0f, 16.0f, gfx.ui(252, 211, 77, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 12.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
     nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
-    nvgText(vg, ix + 36.0f, ry + 7.0f, "Quét lại thư mục Books", nullptr);
+    nvgText(vg, ix + 36.0f, ry + 6.0f, "Quét lại thư mục Books", nullptr);
     nvgFontFace(vg, "sans");
     nvgFontSize(vg, 10.0f);
     nvgFillColor(vg, gfx.ui(148, 163, 184, 255));
     std::string subMsg = rescanStatus.empty() ? "Cập nhật cache tại ports/cozyread/data/cache.json" : rescanStatus;
-    Gfx::drawTextTruncated(vg, ix + 36.0f, ry + 23.0f, innerW - 156.0f, subMsg);
+    Gfx::drawTextTruncated(vg, ix + 36.0f, ry + 21.5f, innerW - 156.0f, subMsg);
 
     float rBtnW = 104.0f;
     float rBtnX = ix + innerW - 12.0f - rBtnW;
-    Gfx::drawFlushRect(vg, rBtnX, ry + 8.0f, rBtnW, 26.0f, 6.0f,
+    Gfx::drawFlushRect(vg, rBtnX, ry + 7.5f, rBtnW, 25.0f, 6.0f,
                        gfx.ui(245, 158, 11, 51), gfx.ui(251, 191, 36, 102), 1.0f, true);
     if (isRescanning) {
       nvgSave(vg);
-      nvgTranslate(vg, rBtnX + 16.0f, ry + 21.0f);
+      nvgTranslate(vg, rBtnX + 16.0f, ry + 20.0f);
       nvgRotate(vg, timeSec * 6.0f);
       drawIcon(vg, IconId::RefreshCw, -6.0f, -6.0f, 12.0f, gfx.ui(253, 230, 138, 255));
       nvgRestore(vg);
     } else {
-      drawIcon(vg, IconId::RefreshCw, rBtnX + 10.0f, ry + 15.0f, 12.0f, gfx.ui(253, 230, 138, 255));
+      drawIcon(vg, IconId::RefreshCw, rBtnX + 10.0f, ry + 14.0f, 12.0f, gfx.ui(253, 230, 138, 255));
     }
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 11.5f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(253, 230, 138, 255));
-    nvgText(vg, rBtnX + 27.0f, ry + 21.0f, isRescanning ? "Đang quét..." : "[A] Quét lại", nullptr);
+    nvgText(vg, rBtnX + 27.0f, ry + 20.0f, isRescanning ? "Đang quét..." : "[A] Quét lại", nullptr);
 
   } else if (activeTab == SettingsTab::Controls) {
     // Sub-tab bar

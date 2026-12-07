@@ -1196,6 +1196,135 @@ void saveRgbaAsJpegThumb(const std::string& path, int w, int h, const uint8_t* r
   stbi_write_jpg_to_func(&stbiWriteCallback, &ofs, w, h, 4, rgba, 84);
 }
 
+void rgbToHsl(float r, float g, float b, float& outH, float& outS, float& outL) {
+  float mx = std::max({r, g, b});
+  float mn = std::min({r, g, b});
+  outL = 0.5f * (mx + mn);
+  float d = mx - mn;
+  if (d < 1e-5f) {
+    outH = 0.0f;
+    outS = 0.0f;
+    return;
+  }
+  outS = (outL > 0.5f) ? d / (2.0f - mx - mn) : d / (mx + mn);
+  if (mx == r) outH = (g - b) / d + (g < b ? 6.0f : 0.0f);
+  else if (mx == g) outH = (b - r) / d + 2.0f;
+  else outH = (r - g) / d + 4.0f;
+  outH /= 6.0f;
+}
+
+float hueToRgb(float p, float q, float t) {
+  if (t < 0.0f) t += 1.0f;
+  if (t > 1.0f) t -= 1.0f;
+  if (t < 1.0f / 6.0f) return p + (q - p) * 6.0f * t;
+  if (t < 0.5f) return q;
+  if (t < 2.0f / 3.0f) return p + (q - p) * (2.0f / 3.0f - t) * 6.0f;
+  return p;
+}
+
+void hslToRgb(float h, float s, float l, float& r, float& g, float& b) {
+  if (s < 1e-4f) {
+    r = g = b = l;
+    return;
+  }
+  float q = (l < 0.5f) ? (l * (1.0f + s)) : (l + s - l * s);
+  float p = 2.0f * l - q;
+  r = hueToRgb(p, q, h + 1.0f / 3.0f);
+  g = hueToRgb(p, q, h);
+  b = hueToRgb(p, q, h - 1.0f / 3.0f);
+}
+
+ColorRGBA computeCoverAmbientColor(const uint8_t* rgba, int w, int h) {
+  if (!rgba || w <= 0 || h <= 0) return {56, 189, 248, 86};
+  constexpr int kBins = 24;
+  double binWeight[kBins] = {};
+  double binR[kBins] = {};
+  double binG[kBins] = {};
+  double binB[kBins] = {};
+  double sumAllR = 0.0, sumAllG = 0.0, sumAllB = 0.0, sumAllW = 0.0;
+  double totalChromaticW = 0.0;
+
+  int marginX = std::max(0, w / 18);
+  int marginY = std::max(0, h / 18);
+  int x0 = marginX, x1 = std::max(x0 + 1, w - marginX);
+  int y0 = marginY, y1 = std::max(y0 + 1, h - marginY);
+  int stepX = std::max(1, (x1 - x0) / 36);
+  int stepY = std::max(1, (y1 - y0) / 36);
+
+  for (int y = y0; y < y1; y += stepY) {
+    for (int x = x0; x < x1; x += stepX) {
+      size_t idx = (static_cast<size_t>(y) * w + x) * 4;
+      uint8_t a = rgba[idx + 3];
+      if (a < 128) continue;
+      float r = rgba[idx + 0] / 255.0f;
+      float g = rgba[idx + 1] / 255.0f;
+      float b = rgba[idx + 2] / 255.0f;
+      float hh = 0.0f, ss = 0.0f, ll = 0.0f;
+      rgbToHsl(r, g, b, hh, ss, ll);
+
+      double baseW = (ll > 0.05f && ll < 0.94f) ? 1.0 : 0.2;
+      sumAllR += r * baseW;
+      sumAllG += g * baseW;
+      sumAllB += b * baseW;
+      sumAllW += baseW;
+
+      if (ss > 0.14f && ll > 0.08f && ll < 0.90f) {
+        double wPix = (0.30 + ss * 1.9) * std::max(0.25, 1.0 - std::fabs(ll - 0.50) * 0.95);
+        int bin = static_cast<int>(std::floor(hh * kBins)) % kBins;
+        if (bin < 0) bin += kBins;
+        binWeight[bin] += wPix;
+        binR[bin] += r * wPix;
+        binG[bin] += g * wPix;
+        binB[bin] += b * wPix;
+        totalChromaticW += wPix;
+      }
+    }
+  }
+
+  double outR = 0.22, outG = 0.65, outB = 0.92;
+  if (totalChromaticW > sumAllW * 0.04) {
+    int bestBin = 0;
+    double bestScore = -1.0;
+    for (int i = 0; i < kBins; ++i) {
+      double smoothScore = binWeight[i] +
+                           0.45 * binWeight[(i + kBins - 1) % kBins] +
+                           0.45 * binWeight[(i + 1) % kBins];
+      if (smoothScore > bestScore) {
+        bestScore = smoothScore;
+        bestBin = i;
+      }
+    }
+    int bPrev = (bestBin + kBins - 1) % kBins;
+    int bNext = (bestBin + 1) % kBins;
+    double wSum = binWeight[bestBin] + 0.5 * binWeight[bPrev] + 0.5 * binWeight[bNext];
+    if (wSum > 1e-6) {
+      outR = (binR[bestBin] + 0.5 * binR[bPrev] + 0.5 * binR[bNext]) / wSum;
+      outG = (binG[bestBin] + 0.5 * binG[bPrev] + 0.5 * binG[bNext]) / wSum;
+      outB = (binB[bestBin] + 0.5 * binB[bPrev] + 0.5 * binB[bNext]) / wSum;
+    }
+  } else if (sumAllW > 1e-6) {
+    outR = sumAllR / sumAllW;
+    outG = sumAllG / sumAllW;
+    outB = sumAllB / sumAllW;
+  }
+
+  float fh = 0.0f, fs = 0.0f, fl = 0.0f;
+  rgbToHsl(static_cast<float>(outR), static_cast<float>(outG), static_cast<float>(outB), fh, fs, fl);
+  if (fs > 0.08f) {
+    fs = std::clamp(fs * 1.12f, 0.18f, 0.86f);
+  }
+  fl = std::clamp(fl, 0.48f, 0.72f);
+  float nr = 0.0f, ng = 0.0f, nb = 0.0f;
+  hslToRgb(fh, fs, fl, nr, ng, nb);
+
+  return {
+    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(nr * 255.0f)), 0, 255)),
+    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(ng * 255.0f)), 0, 255)),
+    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(nb * 255.0f)), 0, 255)),
+    86
+  };
+}
+
 } // namespace
 
 BookStore::~BookStore() {
@@ -1235,13 +1364,20 @@ void BookStore::shutdown() {
 void BookStore::writeThumbFile(const std::string& bookId,
                                const uint8_t* data,
                                size_t len,
-                               std::string& outPath) {
+                               std::string& outPath,
+                               ColorRGBA* outAmbient,
+                               bool* outHasAmbient) {
   fz_context* ctx = fz_new_context(nullptr, nullptr, 32 << 20);
   int w = 0, h = 0;
   std::vector<uint8_t> rgba;
   bool ok = decodeImageBufferToRGBA(ctx, data, len, 360, w, h, rgba);
   if (ctx) fz_drop_context(ctx);
   if (!ok) return;
+
+  if (outAmbient) {
+    *outAmbient = computeCoverAmbientColor(rgba.data(), w, h);
+    if (outHasAmbient) *outHasAmbient = true;
+  }
 
   fs::path dst = fs::path(thumbsDir_) / (bookId + ".jpg");
   if (!isContainedPath(thumbsDir_, dst)) return;
@@ -1304,11 +1440,13 @@ std::vector<BookItem> BookStore::scanBooksDirectory(const std::vector<BookItem>&
     size_t palIdx = idx % 5;
 
     std::string coverPath;
+    ColorRGBA sidecarAmb{56, 189, 248, 86};
+    bool hasSidecarAmb = false;
     std::string sidecar = findSidecarCover(fullPath);
     if (!sidecar.empty()) {
       std::vector<uint8_t> buf;
       if (readFileBytes(sidecar, buf)) {
-        writeThumbFile(id, buf.data(), buf.size(), coverPath);
+        writeThumbFile(id, buf.data(), buf.size(), coverPath, &sidecarAmb, &hasSidecarAmb);
       }
     }
 
@@ -1324,7 +1462,13 @@ std::vector<BookItem> BookStore::scanBooksDirectory(const std::vector<BookItem>&
       item.folderId = folderId;
       item.folderName = folderName;
       item.filePath = fullPath;
-      if (!coverPath.empty()) item.coverImagePath = coverPath;
+      if (!coverPath.empty()) {
+        item.coverImagePath = coverPath;
+        if (hasSidecarAmb) {
+          item.thumbAmbientColor = sidecarAmb;
+          item.hasThumbAmbient = true;
+        }
+      }
       if (!item.coverImagePath.empty()) {
         activeThumbs.insert(fs::path(item.coverImagePath).filename().string());
       }
@@ -1344,6 +1488,8 @@ std::vector<BookItem> BookStore::scanBooksDirectory(const std::vector<BookItem>&
     item.filePath = fullPath;
     item.format = fmt;
     item.coverImagePath = coverPath;
+    item.thumbAmbientColor = sidecarAmb;
+    item.hasThumbAmbient = hasSidecarAmb;
     item.fallbackStyle = {PALETTE_BG[palIdx], PALETTE_ACCENT[palIdx], PALETTE_MOTIF[palIdx]};
     item.ambientColor = PALETTE_AMBIENT[palIdx];
     item.synopsis = std::string("Tệp ") + formatLabel(fmt) + " trong thư mục " + folderName;
@@ -1358,7 +1504,8 @@ std::vector<BookItem> BookStore::scanBooksDirectory(const std::vector<BookItem>&
       item.charCount = epub.charCount;
       item.wordCount = epub.wordCount;
       if (item.coverImagePath.empty() && !epub.coverBytes.empty()) {
-        writeThumbFile(id, epub.coverBytes.data(), epub.coverBytes.size(), item.coverImagePath);
+        writeThumbFile(id, epub.coverBytes.data(), epub.coverBytes.size(),
+                       item.coverImagePath, &item.thumbAmbientColor, &item.hasThumbAmbient);
       }
     } else if (fmt == BookFormat::CBZ) {
       auto entries = listCbzEntries(fullPath);
@@ -1387,7 +1534,8 @@ std::vector<BookItem> BookStore::scanBooksDirectory(const std::vector<BookItem>&
             size_t sz = 0;
             void* ptr = mz_zip_reader_extract_to_heap(&zip, static_cast<mz_uint>(idx0), &sz, 0);
             if (ptr) {
-              writeThumbFile(id, static_cast<const uint8_t*>(ptr), sz, item.coverImagePath);
+              writeThumbFile(id, static_cast<const uint8_t*>(ptr), sz,
+                             item.coverImagePath, &item.thumbAmbientColor, &item.hasThumbAmbient);
               mz_free(ptr);
             }
           }
@@ -1453,6 +1601,11 @@ std::vector<BookItem> BookStore::scanBooksDirectory(const std::vector<BookItem>&
       static_cast<int>(b.fallbackStyle.motif),
       b.ambientColor.r, b.ambientColor.g, b.ambientColor.b, b.ambientColor.a
     };
+    if (b.hasThumbAmbient) {
+      j["thumbAmbient"] = {
+        b.thumbAmbientColor.r, b.thumbAmbientColor.g, b.thumbAmbientColor.b, b.thumbAmbientColor.a
+      };
+    }
     if (b.pdfMeta.hasAny()) {
       j["pdfMeta"] = {
         {"subject", b.pdfMeta.subject},
@@ -1529,6 +1682,13 @@ std::vector<BookItem> parseCachedBooks(const json& cacheJson) {
         jValU8(p[7], 56), jValU8(p[8], 189), jValU8(p[9], 248), jValU8(p[10], 72)
       };
     }
+    if (j.contains("thumbAmbient") && j["thumbAmbient"].is_array() && j["thumbAmbient"].size() >= 4) {
+      const auto& ta = j["thumbAmbient"];
+      b.thumbAmbientColor = {
+        jValU8(ta[0], 56), jValU8(ta[1], 189), jValU8(ta[2], 248), jValU8(ta[3], 86)
+      };
+      b.hasThumbAmbient = true;
+    }
     if (j.contains("pdfMeta") && j["pdfMeta"].is_object()) {
       const auto& m = j["pdfMeta"];
       b.pdfMeta.subject = jStr(m, "subject");
@@ -1587,6 +1747,7 @@ PersistedStateBundle parseSettingsBundle(const json& sj) {
     out.settings.sfxEnabled = jBool(s, "sfxEnabled", out.settings.sfxEnabled);
     out.settings.sfxVolume = std::clamp(jFlt(s, "sfxVolume", out.settings.sfxVolume), 0.0f, 1.0f);
     out.settings.showHints = jBool(s, "showHints", out.settings.showHints);
+    out.settings.libraryCoverAmbient = (jStr(s, "libraryAmbientMode", "default") == "cover");
     std::string sortId = jStr(s, "sortBy", "default");
     for (int i = 0; i < 9; ++i) {
       if (getSortModes()[i].id == sortId) out.settings.sortBy = getSortModes()[i].mode;
@@ -1686,6 +1847,7 @@ void BookStore::saveState(const PersistedStateBundle& bundle,
     {"sfxEnabled", bundle.settings.sfxEnabled},
     {"sfxVolume", bundle.settings.sfxVolume},
     {"showHints", bundle.settings.showHints},
+    {"libraryAmbientMode", bundle.settings.libraryCoverAmbient ? "cover" : "default"},
     {"sortBy", getSortModes()[static_cast<int>(bundle.settings.sortBy)].id},
     {"pageTurnMode", bundle.settings.pageTurnMode == PageTurnMode::Curl ? "curl"
                       : bundle.settings.pageTurnMode == PageTurnMode::Fade ? "fade"
@@ -1977,6 +2139,10 @@ void BookStore::workerLoop() {
       img.key = job.key;
       if (readFileBytes(job.filePath, buf)) {
         img.ok = decodeImageBufferToRGBA(ctx, buf.data(), buf.size(), 420, img.width, img.height, img.rgba);
+        if (img.ok) {
+          img.dominantColor = computeCoverAmbientColor(img.rgba.data(), img.width, img.height);
+          img.hasDominantColor = true;
+        }
       }
       std::lock_guard<std::mutex> lock(outMtx_);
       readyImages_.push_back(std::move(img));
@@ -2118,6 +2284,8 @@ void BookStore::workerLoop() {
               }
               saveRgbaAsJpegThumb(thumbDst.string(), w, h, rgba.data());
               upd.coverImagePath = thumbDst.string();
+              upd.thumbAmbientColor = computeCoverAmbientColor(rgba.data(), w, h);
+              upd.hasThumbAmbient = true;
             }
           } else {
             upd.coverImagePath = thumbDst.string();
@@ -2143,6 +2311,12 @@ void BookStore::workerLoop() {
                 if (!upd.author.empty()) bj["author"] = upd.author;
                 if (!upd.coverImagePath.empty() && jStr(bj, "coverImagePath").empty()) {
                   bj["coverImagePath"] = upd.coverImagePath;
+                }
+                if (upd.hasThumbAmbient) {
+                  bj["thumbAmbient"] = {
+                    upd.thumbAmbientColor.r, upd.thumbAmbientColor.g,
+                    upd.thumbAmbientColor.b, upd.thumbAmbientColor.a
+                  };
                 }
                 if (!upd.pdfChapters.empty()) {
                   bj["chapterCount"] = upd.pdfChapters.size();

@@ -74,7 +74,7 @@ private:
   void selectSearchResult(const BookItem* book);
   void handleButton(HandheldButton rawBtn);
 
-  static void getPanBounds(float zoom, int rotation, float& outMaxX, float& outMaxY);
+  static void getPanBounds(float zoom, int rotation, bool showHud, float& outMaxX, float& outMaxY);
   static HandheldButton remapReaderDirection(HandheldButton btn, int rotation);
   static HandheldButton remapMenuDirection(HandheldButton btn, int rotation);
   void refreshClockAndBattery();

@@ -63,9 +63,147 @@ ReaderView::~ReaderView() {
 }
 
 void ReaderView::shutdown(Gfx& gfx) {
+  if (sepiaPaperImg_ > 0 && gfx.vg()) {
+    nvgDeleteImage(gfx.vg(), sepiaPaperImg_);
+    sepiaPaperImg_ = 0;
+  }
   gfx.freeFbo(curFbo_); curFbo_ = nullptr;
   gfx.freeFbo(oldFbo_); oldFbo_ = nullptr;
   gfx.freeFbo(newFbo_); newFbo_ = nullptr;
+}
+
+int ReaderView::ensureSepiaPaperTexture(NVGcontext* vg) {
+  if (sepiaPaperImg_ > 0) return sepiaPaperImg_;
+  if (!vg) return 0;
+
+  constexpr int W = 256;
+  constexpr int H = 256;
+  std::vector<uint8_t> rgba(static_cast<size_t>(W) * H * 4, 0);
+
+  auto hashU32 = [](uint32_t x) -> uint32_t {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+  };
+  auto valNoise = [&](int gx, int gy, int period, uint32_t seed) -> float {
+    int wx = ((gx % period) + period) % period;
+    int wy = ((gy % period) + period) % period;
+    uint32_t h = hashU32(static_cast<uint32_t>(wx) * 73856093U ^
+                         static_cast<uint32_t>(wy) * 19349663U ^ seed);
+    return static_cast<float>(h & 0xFFFFU) / 65535.0f;
+  };
+  auto smoothNoise = [&](float x, float y, int period, uint32_t seed) -> float {
+    int ix = static_cast<int>(std::floor(x));
+    int iy = static_cast<int>(std::floor(y));
+    float fx = x - ix;
+    float fy = y - iy;
+    float ux = fx * fx * (3.0f - 2.0f * fx);
+    float uy = fy * fy * (3.0f - 2.0f * fy);
+    float a = valNoise(ix, iy, period, seed);
+    float b = valNoise(ix + 1, iy, period, seed);
+    float c = valNoise(ix, iy + 1, period, seed);
+    float d = valNoise(ix + 1, iy + 1, period, seed);
+    return (a + (b - a) * ux) * (1.0f - uy) + (c + (d - c) * ux) * uy;
+  };
+
+  // Base organic cloud mottling + fine laid grain
+  std::vector<float> accumR(static_cast<size_t>(W) * H, 0.0f);
+  std::vector<float> accumG(static_cast<size_t>(W) * H, 0.0f);
+  std::vector<float> accumB(static_cast<size_t>(W) * H, 0.0f);
+  std::vector<float> accumA(static_cast<size_t>(W) * H, 0.0f);
+
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      float cloud = smoothNoise(x / 32.0f, y / 32.0f, 8, 101U) * 0.6f +
+                    smoothNoise(x / 16.0f, y / 16.0f, 16, 202U) * 0.4f;
+      float fine = static_cast<float>(hashU32(static_cast<uint32_t>(y * W + x) * 2654435761U) & 0xFFU) / 255.0f;
+      // Warm cotton tint deviation around neutral
+      float delta = (cloud - 0.5f) * 0.55f + (fine - 0.5f) * 0.45f;
+      size_t p = static_cast<size_t>(y) * W + x;
+      if (delta >= 0.0f) {
+        accumR[p] = 255.0f;
+        accumG[p] = 248.0f;
+        accumB[p] = 232.0f;
+        accumA[p] = delta * 14.0f;
+      } else {
+        accumR[p] = 104.0f;
+        accumG[p] = 74.0f;
+        accumB[p] = 38.0f;
+        accumA[p] = (-delta) * 18.0f;
+      }
+    }
+  }
+
+  // Subtle cellulose micro-fibers (wrapped toroidally so tiles seamlessly)
+  auto blendPixel = [&](int px, int py, float r, float g, float b, float a) {
+    int wx = ((px % W) + W) % W;
+    int wy = ((py % H) + H) % H;
+    size_t idx = static_cast<size_t>(wy) * W + wx;
+    float curA = accumA[idx] / 255.0f;
+    float addA = std::clamp(a, 0.0f, 1.0f);
+    float outA = curA + addA * (1.0f - curA);
+    if (outA > 1e-4f) {
+      accumR[idx] = (accumR[idx] * curA + r * addA * (1.0f - curA)) / outA;
+      accumG[idx] = (accumG[idx] * curA + g * addA * (1.0f - curA)) / outA;
+      accumB[idx] = (accumB[idx] * curA + b * addA * (1.0f - curA)) / outA;
+      accumA[idx] = std::min(255.0f, outA * 255.0f);
+    }
+  };
+
+  uint32_t rng = 0x9e3779b9U;
+  auto nextRand = [&]() -> float {
+    rng = hashU32(rng + 0x6d2b79f5U);
+    return static_cast<float>(rng & 0xFFFFU) / 65535.0f;
+  };
+
+  for (int f = 0; f < 260; ++f) {
+    float sx = nextRand() * W;
+    float sy = nextRand() * H;
+    float ang = nextRand() * 6.2831853f;
+    float len = 4.0f + nextRand() * 11.0f;
+    float curve = (nextRand() - 0.5f) * 0.55f;
+    bool lightStrand = (f % 3 == 0);
+    float sr = lightStrand ? 255.0f : 112.0f;
+    float sg = lightStrand ? 250.0f : 78.0f;
+    float sb = lightStrand ? 235.0f : 42.0f;
+    float sa = lightStrand ? 0.045f : (0.032f + nextRand() * 0.026f);
+
+    int steps = static_cast<int>(std::ceil(len * 1.6f));
+    float cx = sx, cy = sy;
+    for (int s = 0; s <= steps; ++s) {
+      float t = static_cast<float>(s) / std::max(1, steps);
+      float taper = std::sin(t * 3.1415926f);
+      float aStep = sa * taper;
+      int ix = static_cast<int>(std::floor(cx));
+      int iy = static_cast<int>(std::floor(cy));
+      float fx = cx - ix;
+      float fy = cy - iy;
+      blendPixel(ix, iy, sr, sg, sb, aStep * (1.0f - fx) * (1.0f - fy));
+      blendPixel(ix + 1, iy, sr, sg, sb, aStep * fx * (1.0f - fy));
+      blendPixel(ix, iy + 1, sr, sg, sb, aStep * (1.0f - fx) * fy);
+      blendPixel(ix + 1, iy + 1, sr, sg, sb, aStep * fx * fy);
+      float stepLen = len / std::max(1, steps);
+      ang += curve / std::max(1, steps);
+      cx += std::cos(ang) * stepLen;
+      cy += std::sin(ang) * stepLen;
+    }
+  }
+
+  for (size_t i = 0; i < static_cast<size_t>(W) * H; ++i) {
+    uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(accumA[i])), 0, 255));
+    // Store premultiplied RGBA for NanoVG
+    float af = a / 255.0f;
+    rgba[i * 4 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(accumR[i] * af)), 0, 255));
+    rgba[i * 4 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(accumG[i] * af)), 0, 255));
+    rgba[i * 4 + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(accumB[i] * af)), 0, 255));
+    rgba[i * 4 + 3] = a;
+  }
+
+  sepiaPaperImg_ = nvgCreateImageRGBA(vg, W, H, NVG_IMAGE_REPEATX | NVG_IMAGE_REPEATY, rgba.data());
+  return sepiaPaperImg_;
 }
 
 void ReaderView::invalidateSpreadCache() {
@@ -122,8 +260,8 @@ void ReaderView::update(float dt, const ReaderRenderContext& ctx) {
     float dur = ctx.settings.pageTurnMode == PageTurnMode::Curl
                     ? 0.45f
                     : ctx.settings.pageTurnMode == PageTurnMode::Fade
-                          ? 0.30f
-                          : 0.24f;
+                          ? 0.60f
+                          : 0.48f;
     turnElapsed_ += dt / dur;
     if (turnElapsed_ >= 1.0f) {
       turnElapsed_ = 1.0f;
@@ -202,6 +340,16 @@ void ReaderView::renderSinglePage(NVGcontext* vg,
   nvgRect(vg, x, y, w, h);
   nvgFillColor(vg, Gfx::toNvg(theme.pageBg));
   nvgFill(vg);
+  if (settings.readerTheme == ReaderTheme::Sepia) {
+    int paperTex = ensureSepiaPaperTexture(vg);
+    if (paperTex > 0) {
+      NVGpaint paperPat = nvgImagePattern(vg, 0, 0, 256.0f, 256.0f, 0.0f, paperTex, 1.0f);
+      nvgBeginPath(vg);
+      nvgRect(vg, x, y, w, h);
+      nvgFillPaint(vg, paperPat);
+      nvgFill(vg);
+    }
+  }
 
   float px = compactVertical ? 20.0f : 24.0f;
   float py = compactVertical ? 12.0f : 16.0f;
@@ -375,6 +523,16 @@ void ReaderView::renderSpreadToFbo(Gfx& gfx,
   nvgRect(vg, 0, 0, w, h);
   nvgFillColor(vg, isComic ? nvgRGBA(0x09, 0x0b, 0x10, 255) : Gfx::toNvg(theme.pageBg));
   nvgFill(vg);
+  if (!isComic && settings.readerTheme == ReaderTheme::Sepia) {
+    int paperTex = ensureSepiaPaperTexture(vg);
+    if (paperTex > 0) {
+      NVGpaint paperPat = nvgImagePattern(vg, 0, 0, 256.0f, 256.0f, 0.0f, paperTex, 0.85f);
+      nvgBeginPath(vg);
+      nvgRect(vg, 0, 0, w, h);
+      nvgFillPaint(vg, paperPat);
+      nvgFill(vg);
+    }
+  }
 
   int totalP = static_cast<int>(book.pages.size());
   int safeIdx = totalP > 0 ? std::clamp(pageIdx, 0, totalP - 1) : 0;
@@ -768,8 +926,18 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
   nvgScissor(vg, 0, hudTop, spreadW, spreadH);
   nvgBeginPath(vg);
   nvgRect(vg, 0, hudTop, spreadW, spreadH);
-  nvgFillColor(vg, isComic ? nvgRGBA(0x09, 0x0b, 0x10, 255) : Gfx::toNvg(theme.pageBg));
+  nvgFillColor(vg, outerBg);
   nvgFill(vg);
+  if (!isComic && ctx.settings.readerTheme == ReaderTheme::Sepia) {
+    int paperTex = ensureSepiaPaperTexture(vg);
+    if (paperTex > 0) {
+      NVGpaint paperPat = nvgImagePattern(vg, 0, 0, 256.0f, 256.0f, 0.0f, paperTex, 0.9f);
+      nvgBeginPath(vg);
+      nvgRect(vg, 0, hudTop, spreadW, spreadH);
+      nvgFillPaint(vg, paperPat);
+      nvgFill(vg);
+    }
+  }
 
   nvgSave(vg);
   float areaCx = spreadW * 0.5f;
@@ -797,6 +965,15 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
       nvgFill(vg);
     } else if (ctx.settings.pageTurnMode == PageTurnMode::Slide) {
       float p = Gfx::cubicBezier(turnElapsed_, 0.16f, 1.0f, 0.30f, 1.0f);
+      float oldOffX = (ctx.turnNext ? -24.0f : 24.0f) * p;
+      float oldAl = 1.0f - p;
+      if (oldAl > 0.01f) {
+        NVGpaint pOld = nvgImagePattern(vg, oldOffX, 0, spreadW, spreadH, 0.0f, oldFbo_->image, oldAl);
+        nvgBeginPath(vg);
+        nvgRect(vg, oldOffX, 0, spreadW, spreadH);
+        nvgFillPaint(vg, pOld);
+        nvgFill(vg);
+      }
       float offsetX = (ctx.turnNext ? 48.0f : -48.0f) * (1.0f - p);
       float al = 0.35f + 0.65f * p;
       NVGpaint pNew = nvgImagePattern(vg, offsetX, 0, spreadW, spreadH, 0.0f, newFbo_->image, al);

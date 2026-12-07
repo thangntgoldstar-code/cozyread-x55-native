@@ -182,6 +182,8 @@ struct BookItem {
   std::string coverImagePath; // File path inside cache/thumbs/
   FallbackStyle fallbackStyle;
   ColorRGBA ambientColor{56, 189, 248, 72};
+  ColorRGBA thumbAmbientColor{56, 189, 248, 84};
+  bool hasThumbAmbient = false;
   std::string synopsis;
 
   int totalPages = 1;
@@ -207,6 +209,7 @@ struct AppSettings {
   bool sfxEnabled = true;
   float sfxVolume = 0.7f;
   bool showHints = true;
+  bool libraryCoverAmbient = false;
   LibrarySortMode sortBy = LibrarySortMode::Default;
   PageTurnMode pageTurnMode = PageTurnMode::Curl;
   ReaderTheme readerTheme = ReaderTheme::Sepia;

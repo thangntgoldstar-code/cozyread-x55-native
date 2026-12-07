@@ -339,12 +339,19 @@ void App::refreshClockAndBattery() {
   battery_ = BookStore::readBatterySysfs();
 }
 
-void App::getPanBounds(float zoom, int rotation, float& outMaxX, float& outMaxY) {
+void App::getPanBounds(float zoom, int rotation, bool showHud, float& outMaxX, float& outMaxY) {
+  if (zoom <= 1.01f) {
+    outMaxX = 0.0f;
+    outMaxY = 0.0f;
+    return;
+  }
   bool isPortrait = (rotation == 90 || rotation == 270);
-  float baseW = isPortrait ? 460.0f : 780.0f;
-  float baseH = isPortrait ? 780.0f : 460.0f;
-  outMaxX = std::max(0.0f, std::round(((zoom - 1.0f) * 0.5f) * baseW));
-  outMaxY = std::max(0.0f, std::round(((zoom - 1.0f) * 0.5f) * baseH));
+  float spreadW = isPortrait ? LOGICAL_H : LOGICAL_W;
+  float virtualH = isPortrait ? LOGICAL_W : LOGICAL_H;
+  float spreadH = std::max(40.0f, virtualH - (showHud ? 84.0f : 0.0f));
+  constexpr float kEdgeMargin = 10.0f;
+  outMaxX = std::max(0.0f, std::round(((zoom - 1.0f) * 0.5f) * spreadW + kEdgeMargin));
+  outMaxY = std::max(0.0f, std::round(((zoom - 1.0f) * 0.5f) * spreadH + kEdgeMargin));
 }
 
 HandheldButton App::remapReaderDirection(HandheldButton btn, int rotation) {
@@ -750,7 +757,7 @@ void App::cycleZoom() {
     showToast("Phóng to: 100% (Vừa khung)");
   } else {
     float maxX = 0.0f, maxY = 0.0f;
-    getPanBounds(zoomLevel_, settings_.rotation, maxX, maxY);
+    getPanBounds(zoomLevel_, settings_.rotation, showReaderHud_, maxX, maxY);
     panX_ = std::clamp(panX_, -maxX, maxX);
     panY_ = std::clamp(panY_, -maxY, maxY);
     showToast("Phóng to: " + std::to_string(static_cast<int>(std::llround(zoomLevel_ * 100.0f))) +
@@ -999,6 +1006,12 @@ void App::handleButton(HandheldButton rawBtn) {
     if (btn == HandheldButton::SELECT) {
       sfx_.playToggle();
       showReaderHud_ = !showReaderHud_;
+      if (zoomLevel_ > 1.01f) {
+        float maxX = 0.0f, maxY = 0.0f;
+        getPanBounds(zoomLevel_, settings_.rotation, showReaderHud_, maxX, maxY);
+        panX_ = std::clamp(panX_, -maxX, maxX);
+        panY_ = std::clamp(panY_, -maxY, maxY);
+      }
       readerView_.invalidateSpreadCache();
       markDirtySave();
     } else if (btn == HandheldButton::A) {
@@ -1009,7 +1022,7 @@ void App::handleButton(HandheldButton rawBtn) {
       HandheldButton panBtn = remapMenuDirection(rawBtn, settings_.rotation);
       float step = std::round(70.0f * std::min(2.0f, zoomLevel_));
       float maxX = 0.0f, maxY = 0.0f;
-      getPanBounds(zoomLevel_, settings_.rotation, maxX, maxY);
+      getPanBounds(zoomLevel_, settings_.rotation, showReaderHud_, maxX, maxY);
       if (panBtn == HandheldButton::RIGHT) panX_ -= step;
       else if (panBtn == HandheldButton::LEFT) panX_ += step;
       else if (panBtn == HandheldButton::DOWN) panY_ -= step;
@@ -1171,10 +1184,10 @@ void App::handleButton(HandheldButton rawBtn) {
     } else if (settingsTab_ == SettingsTab::General) {
       if (rawBtn == HandheldButton::UP) {
         sfx_.playHover();
-        settingsRow_ = (settingsRow_ + 7) % 8;
+        settingsRow_ = (settingsRow_ + 8) % 9;
       } else if (rawBtn == HandheldButton::DOWN) {
         sfx_.playHover();
-        settingsRow_ = (settingsRow_ + 1) % 8;
+        settingsRow_ = (settingsRow_ + 1) % 9;
       } else if (rawBtn == HandheldButton::LEFT || rawBtn == HandheldButton::RIGHT ||
                  rawBtn == HandheldButton::A) {
         int delta = (rawBtn == HandheldButton::LEFT) ? -1 : 1;
@@ -1204,17 +1217,23 @@ void App::handleButton(HandheldButton rawBtn) {
           markDirtySave();
         } else if (settingsRow_ == 4) {
           sfx_.playToggle();
-          settings_.uiBrightness = std::clamp(settings_.uiBrightness + delta * 5, 60, 160);
+          settings_.libraryCoverAmbient = !settings_.libraryCoverAmbient;
+          showToast(settings_.libraryCoverAmbient ? "Màu nền Thư viện: Theo bìa sách"
+                                                  : "Màu nền Thư viện: Mặc định");
           markDirtySave();
         } else if (settingsRow_ == 5) {
           sfx_.playToggle();
-          settings_.uiTone = std::clamp(settings_.uiTone + delta * 5, -50, 50);
+          settings_.uiBrightness = std::clamp(settings_.uiBrightness + delta * 5, 60, 160);
           markDirtySave();
         } else if (settingsRow_ == 6) {
           sfx_.playToggle();
+          settings_.uiTone = std::clamp(settings_.uiTone + delta * 5, -50, 50);
+          markDirtySave();
+        } else if (settingsRow_ == 7) {
+          sfx_.playToggle();
           settings_.showHints = !settings_.showHints;
           markDirtySave();
-        } else if (settingsRow_ == 7 && rawBtn == HandheldButton::A) {
+        } else if (settingsRow_ == 8 && rawBtn == HandheldButton::A) {
           startRescan();
         }
       }
@@ -1343,7 +1362,21 @@ void App::update(float dt) {
   for (const auto& img : imgs) {
     gfx_.uploadDecodedImage(img);
     if (img.key.rfind("thumb:", 0) == 0) {
-      gfx_.invalidateBookCover(img.key.substr(6));
+      std::string bid = img.key.substr(6);
+      if (img.ok && img.hasDominantColor) {
+        if (BookItem* b = findBookById(bid)) {
+          b->thumbAmbientColor = img.dominantColor;
+          b->hasThumbAmbient = true;
+        }
+        for (auto& fb : filteredBooks_) {
+          if (fb.id == bid) {
+            fb.thumbAmbientColor = img.dominantColor;
+            fb.hasThumbAmbient = true;
+            break;
+          }
+        }
+      }
+      gfx_.invalidateBookCover(bid);
     } else if (!activeBookId_.empty() &&
                (img.key.rfind("cbz:" + activeBookId_ + ":", 0) == 0 ||
                 img.key.rfind("pdf:" + activeBookId_ + ":", 0) == 0)) {
@@ -1360,6 +1393,10 @@ void App::update(float dt) {
       if (!u.author.empty()) b->author = u.author;
       if (!u.coverImagePath.empty()) {
         b->coverImagePath = u.coverImagePath;
+        if (u.hasThumbAmbient) {
+          b->thumbAmbientColor = u.thumbAmbientColor;
+          b->hasThumbAmbient = true;
+        }
         store_.requestImageDecode("thumb:" + b->id, 420);
       }
       b->pdfMeta = u.pdfMeta;
