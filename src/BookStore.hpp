@@ -80,7 +80,8 @@ public:
   static void getCurrentChapterInfo(const BookItem& book,
                                     int& outChapterIdx,
                                     int& outTotalChapters,
-                                    std::string& outTitle);
+                                    std::string& outTitle,
+                                    bool twoPageSpread = false);
   static void getBookTextStats(const BookItem& book,
                                int64_t& outChars,
                                int64_t& outWords);

@@ -3,9 +3,20 @@
 #include "Gfx.hpp"
 #include "Types.hpp"
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace cozy {
+
+struct SphereBookPose {
+  float x = 0.0f;
+  float y = 0.0f;
+  float scale = 1.0f;
+  float opacity = 1.0f;
+  float zOrder = 0.0f;
+  float centerBlend = 0.0f;
+  float reflOpacity = 0.0f;
+};
 
 struct LibraryAnimState {
   float animSelectedIdx = 0.0f;
@@ -27,6 +38,13 @@ struct LibraryAnimState {
   // Library stage view-enter animation (480ms scale 0.94->1, ty 8->0)
   float viewEnterElapsed = 1.0f;
   std::string lastViewKey;
+
+  // Sphere mode simultaneous per-book transition (350ms ease-out matching web)
+  std::unordered_map<std::string, SphereBookPose> sphereFromPoses;
+  std::unordered_map<std::string, SphereBookPose> sphereCurPoses;
+  float sphereAnimElapsed = 1.0f;
+  int sphereLastIdx = -1;
+  bool spherePosesValid = false;
 };
 
 struct LibraryRenderContext {

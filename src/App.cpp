@@ -567,66 +567,48 @@ void App::jumpChapter(bool next) {
   BookItem* ab = findBookById(activeBookId_);
   if (!ab) return;
 
-  if (!ab->pdfChapters.empty()) {
-    auto chaps = BookStore::getBookChapters(*ab);
-    int curChapIdx = 0, totalChaps = 0;
-    std::string curTitle;
-    BookStore::getCurrentChapterInfo(*ab, curChapIdx, totalChaps, curTitle);
-    if (next) {
-      if (curChapIdx + 1 < static_cast<int>(chaps.size())) {
-        jumpToPage(chaps[curChapIdx + 1].pageIdx, chaps[curChapIdx + 1].title);
-      } else {
-        showToast("Đang ở chương cuối");
-      }
-    } else {
-      if (curChapIdx > 0) {
-        jumpToPage(chaps[curChapIdx - 1].pageIdx, chaps[curChapIdx - 1].title);
-      } else if (ab->currentPage > 0) {
-        jumpToPage(0, chaps.empty() ? std::string() : chaps[0].title);
-      } else {
-        showToast("Đang ở chương đầu");
-      }
-    }
-    return;
-  }
+  auto chaps = BookStore::getBookChapters(*ab);
+  if (chaps.empty()) return;
 
-  if (ab->pages.empty()) return;
-  const std::string& curChap = ab->pages[std::clamp(ab->currentPage, 0, static_cast<int>(ab->pages.size()) - 1)].chapter;
-  int target = ab->currentPage;
+  int total = std::max(1, std::max(ab->totalPages, static_cast<int>(ab->pages.size())));
+  int curAnchored = anchorSpreadPage(ab->currentPage, total, settings_.twoPageSpread);
+  int curChapIdx = 0, totalChaps = 0;
+  std::string curTitle;
+  BookStore::getCurrentChapterInfo(*ab, curChapIdx, totalChaps, curTitle, settings_.twoPageSpread);
 
   if (next) {
-    for (int i = ab->currentPage + 1; i < static_cast<int>(ab->pages.size()); ++i) {
-      if (ab->pages[i].chapter != curChap) {
-        target = i;
+    int targetIdx = -1;
+    for (int i = curChapIdx + 1; i < static_cast<int>(chaps.size()); ++i) {
+      int candidateAnchor = anchorSpreadPage(chaps[i].pageIdx, total, settings_.twoPageSpread);
+      if (candidateAnchor > curAnchored) {
+        targetIdx = i;
         break;
       }
     }
-  } else {
-    std::string prevChap;
-    bool found = false;
-    for (int i = ab->currentPage - 1; i >= 0; --i) {
-      if (ab->pages[i].chapter != curChap) {
-        prevChap = ab->pages[i].chapter;
-        found = true;
-        break;
-      }
-    }
-    if (found) {
-      for (int i = 0; i < static_cast<int>(ab->pages.size()); ++i) {
-        if (ab->pages[i].chapter == prevChap) {
-          target = i;
-          break;
-        }
-      }
+    if (targetIdx >= 0) {
+      jumpToPage(chaps[targetIdx].pageIdx, chaps[targetIdx].title);
     } else {
-      target = 0;
+      showToast("Đang ở chương cuối");
     }
-  }
-
-  if (target != ab->currentPage) {
-    jumpToPage(target, ab->pages[target].chapter);
   } else {
-    showToast(next ? "Đang ở chương cuối" : "Đang ở chương đầu");
+    int targetIdx = -1;
+    for (int i = curChapIdx - 1; i >= 0; --i) {
+      int candidateAnchor = anchorSpreadPage(chaps[i].pageIdx, total, settings_.twoPageSpread);
+      if (candidateAnchor < curAnchored) {
+        targetIdx = i;
+        break;
+      }
+    }
+    if (targetIdx >= 0) {
+      while (targetIdx > 0 && chaps[targetIdx - 1].pageIdx == chaps[targetIdx].pageIdx) {
+        --targetIdx;
+      }
+      jumpToPage(chaps[targetIdx].pageIdx, chaps[targetIdx].title);
+    } else if (ab->currentPage > 0) {
+      jumpToPage(0, chaps[0].title);
+    } else {
+      showToast("Đang ở chương đầu");
+    }
   }
 }
 
@@ -925,7 +907,7 @@ void App::handleButton(HandheldButton rawBtn) {
         if (tocTab_ == TocTab::Chapters) {
           int cIdx = 0, cTot = 0;
           std::string cTitle;
-          BookStore::getCurrentChapterInfo(*ab, cIdx, cTot, cTitle);
+          BookStore::getCurrentChapterInfo(*ab, cIdx, cTot, cTitle, settings_.twoPageSpread);
           tocIndex_ = cIdx;
         } else {
           tocIndex_ = 0;
@@ -1069,7 +1051,7 @@ void App::handleButton(HandheldButton rawBtn) {
       tocTab_ = TocTab::Chapters;
       int cIdx = 0, cTot = 0;
       std::string cTitle;
-      BookStore::getCurrentChapterInfo(*ab, cIdx, cTot, cTitle);
+      BookStore::getCurrentChapterInfo(*ab, cIdx, cTot, cTitle, settings_.twoPageSpread);
       tocIndex_ = cIdx;
       tocOpen_ = true;
     } else if (btn == HandheldButton::START) {

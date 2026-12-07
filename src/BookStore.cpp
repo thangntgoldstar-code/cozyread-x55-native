@@ -2229,14 +2229,26 @@ BatteryInfo BookStore::readBatterySysfs() {
 std::vector<BookChapterEntry> BookStore::getBookChapters(const BookItem& book) {
   int total = std::max(1, std::max(book.totalPages, static_cast<int>(book.pages.size())));
   if (!book.pdfChapters.empty()) {
+    struct RawChap {
+      std::string title;
+      int pageIdx;
+    };
+    std::vector<RawChap> sorted;
+    sorted.reserve(book.pdfChapters.size());
+    for (const auto& c : book.pdfChapters) {
+      if (c.title.empty()) continue;
+      int pIdx = std::max(0, std::min(total - 1, c.pageIdx));
+      sorted.push_back({c.title, pIdx});
+    }
+    std::stable_sort(sorted.begin(), sorted.end(), [](const RawChap& a, const RawChap& b) {
+      return a.pageIdx < b.pageIdx;
+    });
     std::vector<BookChapterEntry> out;
-    for (size_t i = 0; i < book.pdfChapters.size(); ++i) {
-      if (book.pdfChapters[i].title.empty()) continue;
-      int pIdx = std::max(0, std::min(total - 1, book.pdfChapters[i].pageIdx));
-      int nextIdx = (i + 1 < book.pdfChapters.size())
-                        ? std::max(0, std::min(total - 1, book.pdfChapters[i + 1].pageIdx))
-                        : total;
-      out.push_back({book.pdfChapters[i].title, pIdx, std::max(1, nextIdx - pIdx)});
+    out.reserve(sorted.size());
+    for (size_t i = 0; i < sorted.size(); ++i) {
+      int pIdx = sorted[i].pageIdx;
+      int nextIdx = (i + 1 < sorted.size()) ? sorted[i + 1].pageIdx : total;
+      out.push_back({sorted[i].title, pIdx, std::max(1, nextIdx - pIdx)});
     }
     if (!out.empty()) return out;
   }
@@ -2258,13 +2270,20 @@ std::vector<BookChapterEntry> BookStore::getBookChapters(const BookItem& book) {
 void BookStore::getCurrentChapterInfo(const BookItem& book,
                                       int& outChapterIdx,
                                       int& outTotalChapters,
-                                      std::string& outTitle) {
+                                      std::string& outTitle,
+                                      bool twoPageSpread) {
   auto chaps = getBookChapters(book);
-  int pageIdx = std::max(0, book.currentPage);
+  int total = std::max(1, std::max(book.totalPages, static_cast<int>(book.pages.size())));
+  int pageIdx = std::max(0, std::min(total - 1, book.currentPage));
+  int effectivePage = pageIdx;
+  if (twoPageSpread && total > 1 && pageIdx > 0 && (pageIdx + 1 < total)) {
+    effectivePage = pageIdx + 1;
+  }
   int active = 0;
   for (int i = 0; i < static_cast<int>(chaps.size()); ++i) {
-    if (chaps[i].pageIdx <= pageIdx) active = i;
-    else break;
+    if (chaps[i].pageIdx <= effectivePage) {
+      active = i;
+    }
   }
   outChapterIdx = active;
   outTotalChapters = static_cast<int>(chaps.size());

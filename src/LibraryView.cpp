@@ -92,15 +92,40 @@ float smoothExpDecay(float cur, float target, float speed, float dt) {
   return cur + (target - cur) * f;
 }
 
+SphereBookPose computeSphereTargetPose(int i, int count, int safeIdx, float sphereTilt) {
+  float rel = static_cast<float>(i - safeIdx);
+  while (rel > count * 0.5f) rel -= static_cast<float>(count);
+  while (rel < -count * 0.5f) rel += static_cast<float>(count);
+
+  bool isCenter = (i == safeIdx);
+  float theta = (rel / static_cast<float>(std::max(1, count))) * NVG_PI * 2.0f;
+  float lat = isCenter ? 0.0f : std::sin(i * 1.9f + sphereTilt * 0.5f) * 0.65f;
+  constexpr float Rx = 236.0f;
+  constexpr float Ry = 84.0f;
+  float orbX = std::sin(theta) * std::cos(lat) * Rx;
+  float orbY = std::sin(lat) * Ry;
+  float orbZ = isCenter ? 1.0f : (std::cos(theta) * std::cos(lat));
+  float depthNorm = (orbZ + 1.0f) * 0.5f;
+
+  SphereBookPose p;
+  p.x = isCenter ? 0.0f : orbX;
+  p.y = isCenter ? -6.0f : orbY;
+  p.scale = isCenter ? 1.06f : (0.45f + depthNorm * 0.42f);
+  p.opacity = isCenter ? 1.0f : (0.34f + depthNorm * 0.62f);
+  p.zOrder = isCenter ? 60.0f : std::round(depthNorm * 45.0f);
+  p.centerBlend = isCenter ? 1.0f : 0.0f;
+  p.reflOpacity = isCenter ? 0.92f : (depthNorm > 0.65f ? 0.55f : 0.0f);
+  return p;
+}
+
 } // namespace
 
 void LibraryView::update(float dt, const LibraryRenderContext& ctx) {
   int count = static_cast<int>(ctx.filteredBooks.size());
   int safeIdx = count > 0 ? std::clamp(ctx.selectedIndex, 0, count - 1) : 0;
 
-  // Shortest circular wrap for ring, sphere & cascade modes when looping 0 <-> count-1
+  // Shortest circular wrap for ring & cascade modes when looping 0 <-> count-1
   if (count > 2 && (ctx.viewMode == LibraryViewMode::Ring ||
-                    ctx.viewMode == LibraryViewMode::Sphere ||
                     ctx.viewMode == LibraryViewMode::Cascade)) {
     float diff = static_cast<float>(safeIdx) - anim_.animSelectedIdx;
     if (diff > count * 0.5f) anim_.animSelectedIdx += count;
@@ -117,12 +142,63 @@ void LibraryView::update(float dt, const LibraryRenderContext& ctx) {
 
   // View enter transition trigger
   std::string vk = std::to_string(static_cast<int>(ctx.viewMode)) + "-" + ctx.activeFolder;
-  if (vk != anim_.lastViewKey) {
+  bool viewChanged = (vk != anim_.lastViewKey);
+  if (viewChanged) {
     anim_.lastViewKey = vk;
     anim_.viewEnterElapsed = 0.0f;
     anim_.animSelectedIdx = static_cast<float>(safeIdx);
+    anim_.spherePosesValid = false;
+    anim_.sphereAnimElapsed = 1.0f;
+    anim_.sphereLastIdx = safeIdx;
+    anim_.sphereFromPoses.clear();
+    anim_.sphereCurPoses.clear();
   } else {
     anim_.viewEnterElapsed = std::min(1.0f, anim_.viewEnterElapsed + dt / 0.48f);
+  }
+
+  // Sphere mode simultaneous per-book ease-out interpolation (350ms, matches web transition-all)
+  if (ctx.viewMode == LibraryViewMode::Sphere && count > 0) {
+    if (!anim_.spherePosesValid) {
+      anim_.sphereCurPoses.clear();
+      for (int i = 0; i < count; ++i) {
+        anim_.sphereCurPoses[ctx.filteredBooks[i].id] =
+            computeSphereTargetPose(i, count, safeIdx, anim_.animSphereTilt);
+      }
+      anim_.sphereFromPoses = anim_.sphereCurPoses;
+      anim_.sphereLastIdx = safeIdx;
+      anim_.sphereAnimElapsed = 1.0f;
+      anim_.spherePosesValid = true;
+    } else if (safeIdx != anim_.sphereLastIdx) {
+      anim_.sphereFromPoses = anim_.sphereCurPoses;
+      anim_.sphereLastIdx = safeIdx;
+      anim_.sphereAnimElapsed = 0.0f;
+    }
+
+    if (anim_.sphereAnimElapsed < 1.0f) {
+      anim_.sphereAnimElapsed = std::min(1.0f, anim_.sphereAnimElapsed + dt / 0.35f);
+    }
+    float ep = (anim_.sphereAnimElapsed >= 1.0f)
+                   ? 1.0f
+                   : Gfx::cubicBezier(anim_.sphereAnimElapsed, 0.0f, 0.0f, 0.58f, 1.0f);
+
+    std::unordered_map<std::string, SphereBookPose> nextCur;
+    nextCur.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+      const std::string& bid = ctx.filteredBooks[i].id;
+      SphereBookPose tgt = computeSphereTargetPose(i, count, safeIdx, anim_.animSphereTilt);
+      auto itFrom = anim_.sphereFromPoses.find(bid);
+      SphereBookPose from = (itFrom != anim_.sphereFromPoses.end()) ? itFrom->second : tgt;
+      SphereBookPose cur;
+      cur.x = from.x + (tgt.x - from.x) * ep;
+      cur.y = from.y + (tgt.y - from.y) * ep;
+      cur.scale = from.scale + (tgt.scale - from.scale) * ep;
+      cur.opacity = from.opacity + (tgt.opacity - from.opacity) * ep;
+      cur.zOrder = from.zOrder + (tgt.zOrder - from.zOrder) * ep;
+      cur.centerBlend = from.centerBlend + (tgt.centerBlend - from.centerBlend) * ep;
+      cur.reflOpacity = from.reflOpacity + (tgt.reflOpacity - from.reflOpacity) * ep;
+      nextCur.emplace(bid, cur);
+    }
+    anim_.sphereCurPoses.swap(nextCur);
   }
 
   // Folder ribbon animation trigger
@@ -547,25 +623,12 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
     } else if (ctx.viewMode == LibraryViewMode::Sphere) {
       float cy = mainMidY - 18.0f + stageTy;
       for (int i = 0; i < count; ++i) {
-        float rel = static_cast<float>(i) - anim_.animSelectedIdx;
-        while (rel > count * 0.5f) rel -= count;
-        while (rel < -count * 0.5f) rel += count;
-        bool isCenter = (i == safeIdx);
-        float blendCenter = Gfx::easeOut(std::max(0.0f, 1.0f - std::fabs(rel)));
-        float theta = (rel / std::max(1, count)) * NVG_PI * 2.0f;
-        float lat = std::sin(i * 1.9f + anim_.animSphereTilt * 0.5f) * 0.65f * (1.0f - blendCenter);
-        constexpr float Rx = 236.0f;
-        constexpr float Ry = 84.0f;
-        float orbX = std::sin(theta) * std::cos(lat) * Rx;
-        float orbY = std::sin(lat) * Ry;
-        float orbZ = std::cos(theta) * std::cos(lat);
-        float depthNorm = (orbZ + 1.0f) * 0.5f;
-        float x = orbX * (1.0f - blendCenter);
-        float y = orbY * (1.0f - blendCenter) + (-6.0f) * blendCenter;
-        float orbSc = 0.45f + depthNorm * 0.42f;
-        float orbOp = 0.34f + depthNorm * 0.62f;
-        float sc = (orbSc * (1.0f - blendCenter) + 1.06f * blendCenter) * stageScale;
-        float op = (orbOp * (1.0f - blendCenter) + 1.0f * blendCenter) * stageAlpha;
+        const std::string& bid = ctx.filteredBooks[i].id;
+        auto itPose = anim_.sphereCurPoses.find(bid);
+        SphereBookPose pose = (itPose != anim_.sphereCurPoses.end())
+                                  ? itPose->second
+                                  : computeSphereTargetPose(i, count, safeIdx, anim_.animSphereTilt);
+        float cBlend = std::clamp(pose.centerBlend, 0.0f, 1.0f);
 
         CardDrawSpec spec;
         spec.book = &ctx.filteredBooks[i];
@@ -574,22 +637,22 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
         spec.cardW = 114.0f;
         spec.cardH = 154.0f;
         spec.cornerRadius = 8.0f;
-        spec.tx = x;
-        spec.ty = y;
-        spec.scale = sc;
-        spec.opacity = op;
-        spec.isSelected = isCenter;
-        spec.ringWidth = (isCenter || blendCenter > 0.5f) ? 2.0f : 1.0f;
-        spec.ringColor = (isCenter || blendCenter > 0.5f)
-                             ? ColorRGBA{0x7d, 0xd3, 0xfc, 255}
-                             : ColorRGBA{0x7d, 0xd3, 0xfc, 89};
-        if (blendCenter > 0.1f) {
-          spec.glowRadius = 32.0f * blendCenter;
-          spec.glowColor = {56, 189, 248, static_cast<uint8_t>(166 * blendCenter)};
+        spec.tx = pose.x;
+        spec.ty = pose.y;
+        spec.scale = pose.scale * stageScale;
+        spec.opacity = pose.opacity * stageAlpha;
+        spec.isSelected = (cBlend > 0.5f);
+        spec.ringWidth = 1.0f + 1.0f * cBlend;
+        spec.ringColor = ColorRGBA{
+            0x7d, 0xd3, 0xfc,
+            static_cast<uint8_t>(std::round(89.0f + 166.0f * cBlend))};
+        if (cBlend > 0.02f) {
+          spec.glowRadius = 32.0f * cBlend;
+          spec.glowColor = {56, 189, 248, static_cast<uint8_t>(std::round(166.0f * cBlend))};
         }
-        spec.drawReflection = (blendCenter > 0.15f || depthNorm > 0.65f);
-        spec.reflectionOpacity = 0.55f * (1.0f - blendCenter) + 0.92f * blendCenter;
-        spec.zOrder = (depthNorm * 45.0f) * (1.0f - blendCenter) + 60.0f * blendCenter;
+        spec.drawReflection = (pose.reflOpacity > 0.02f);
+        spec.reflectionOpacity = pose.reflOpacity;
+        spec.zOrder = pose.zOrder;
         cards.push_back(spec);
       }
     } else if (ctx.viewMode == LibraryViewMode::FanDeck) {

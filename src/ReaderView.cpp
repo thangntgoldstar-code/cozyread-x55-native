@@ -1328,7 +1328,8 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
     auto chaptersList = BookStore::getBookChapters(ctx.book);
     int curChapIdx = 0, totChaps = 1;
     std::string curChapTitle;
-    BookStore::getCurrentChapterInfo(ctx.book, curChapIdx, totChaps, curChapTitle);
+    BookStore::getCurrentChapterInfo(ctx.book, curChapIdx, totChaps, curChapTitle,
+                                     ctx.settings.twoPageSpread);
 
     std::vector<int> sortedBms = ctx.book.bookmarks;
     std::sort(sortedBms.begin(), sortedBms.end());
