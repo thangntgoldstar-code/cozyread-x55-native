@@ -133,6 +133,7 @@ private:
   std::mutex outMtx_;
   std::vector<DecodedImage> readyImages_;
   std::vector<PdfMetaUpdate> readyPdfUpdates_;
+  std::mutex cacheFileMtx_;
 };
 
 } // namespace cozy

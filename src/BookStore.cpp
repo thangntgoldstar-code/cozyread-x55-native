@@ -175,10 +175,58 @@ json readJsonSafe(const std::string& filePath, const json& fallback) {
   std::string s = readFileString(filePath);
   if (s.empty()) return fallback;
   try {
-    return json::parse(s);
+    json parsed = json::parse(s);
+    return parsed.is_null() ? fallback : parsed;
   } catch (...) {
     return fallback;
   }
+}
+
+std::string jStr(const json& o, const char* k, const std::string& def = "") {
+  if (!o.is_object() || !o.contains(k)) return def;
+  const auto& v = o[k];
+  return v.is_string() ? v.get<std::string>() : def;
+}
+
+int jInt(const json& o, const char* k, int def = 0) {
+  if (!o.is_object() || !o.contains(k)) return def;
+  const auto& v = o[k];
+  return v.is_number() ? static_cast<int>(std::llround(v.get<double>())) : def;
+}
+
+int64_t jI64(const json& o, const char* k, int64_t def = 0) {
+  if (!o.is_object() || !o.contains(k)) return def;
+  const auto& v = o[k];
+  if (v.is_number_integer()) return v.get<int64_t>();
+  if (v.is_number()) return static_cast<int64_t>(std::llround(v.get<double>()));
+  return def;
+}
+
+float jFlt(const json& o, const char* k, float def = 0.0f) {
+  if (!o.is_object() || !o.contains(k)) return def;
+  const auto& v = o[k];
+  return v.is_number() ? static_cast<float>(v.get<double>()) : def;
+}
+
+bool jBool(const json& o, const char* k, bool def = false) {
+  if (!o.is_object() || !o.contains(k)) return def;
+  const auto& v = o[k];
+  return v.is_boolean() ? v.get<bool>() : def;
+}
+
+uint8_t jValU8(const json& v, uint8_t def = 0) {
+  if (!v.is_number()) return def;
+  int x = static_cast<int>(std::llround(v.get<double>()));
+  return static_cast<uint8_t>(std::clamp(x, 0, 255));
+}
+
+std::string truncateUtf8Bytes(const std::string& s, size_t maxBytes) {
+  if (s.size() <= maxBytes) return s;
+  size_t cut = maxBytes;
+  while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) {
+    --cut;
+  }
+  return s.substr(0, cut);
 }
 
 void appendUtf8(std::string& out, uint32_t cp) {
@@ -290,7 +338,10 @@ std::string getAttrValue(const std::string& attrs, const std::string& attrName) 
   std::string nameLow = toLowerAscii(attrName);
   size_t pos = 0;
   while ((pos = low.find(nameLow, pos)) != std::string::npos) {
-    bool validStart = (pos == 0 || std::isspace(static_cast<unsigned char>(low[pos - 1])));
+    bool validStart = (pos == 0 ||
+                       std::isspace(static_cast<unsigned char>(low[pos - 1])) ||
+                       low[pos - 1] == '"' ||
+                       low[pos - 1] == '\'');
     if (validStart) {
       size_t cur = pos + nameLow.size();
       while (cur < attrs.size() && std::isspace(static_cast<unsigned char>(attrs[cur]))) ++cur;
@@ -355,6 +406,10 @@ std::string resolveZipPosixPath(const std::string& baseDir, const std::string& h
   if (s0 == std::string::npos) return {};
   size_t s1 = clean.find_last_not_of(" \t\r\n");
   clean = urlDecode(clean.substr(s0, s1 - s0 + 1));
+  std::string cleanLow = toLowerAscii(clean);
+  if (cleanLow.rfind("http://", 0) == 0 || cleanLow.rfind("https://", 0) == 0 || cleanLow.rfind("data:", 0) == 0) {
+    return {};
+  }
 
   std::string baseClean = baseDir;
   for (char& c : baseClean) {
@@ -716,7 +771,7 @@ EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
       if (!a.empty()) res.author = a;
       std::string d = extractXmlTagText(opfXml, "dc:description");
       if (d.empty()) d = extractXmlTagText(opfXml, "description");
-      if (!d.empty()) res.synopsis = d.substr(0, 360);
+      if (!d.empty()) res.synopsis = truncateUtf8Bytes(d, 360);
 
       struct ManifestItem {
         std::string id;
@@ -1033,7 +1088,7 @@ std::string findSidecarCover(const fs::path& bookPath) {
     } else if (normalizeVi(entryStem) == "bia") {
       tier = 3; // Tier 3: bìa.* / bia.*
     }
-    if (tier < bestTier || (tier == bestTier && !bestPath.empty() && entry.path().string() < bestPath)) {
+    if (tier < 99 && (tier < bestTier || (tier == bestTier && !bestPath.empty() && entry.path().string() < bestPath))) {
       bestTier = tier;
       bestPath = entry.path().string();
     }
@@ -1148,8 +1203,11 @@ BookStore::~BookStore() {
 }
 
 void BookStore::init(const std::string& portDir, const std::string& booksDir) {
-  portDir_ = fs::weakly_canonical(portDir).string();
-  booksDir_ = fs::weakly_canonical(booksDir).string();
+  std::error_code ec;
+  fs::path canonPort = fs::weakly_canonical(portDir, ec);
+  portDir_ = ec ? portDir : canonPort.string();
+  fs::path canonBooks = fs::weakly_canonical(booksDir, ec);
+  booksDir_ = ec ? booksDir : canonBooks.string();
   dataDir_ = (fs::path(portDir_) / "data").string();
   thumbsDir_ = (fs::path(portDir_) / "cache" / "thumbs").string();
 
@@ -1158,7 +1216,6 @@ void BookStore::init(const std::string& portDir, const std::string& booksDir) {
   progressFile_ = (fs::path(dataDir_) / "progress.json").string();
   backupProgressFile_ = (fs::path(booksDir_) / ".cozyread_progress.json").string();
 
-  std::error_code ec;
   fs::create_directories(dataDir_, ec);
   fs::create_directories(thumbsDir_, ec);
   fs::create_directories(booksDir_, ec);
@@ -1347,7 +1404,7 @@ std::vector<BookItem> BookStore::scanBooksDirectory(const std::vector<BookItem>&
       while (wiss >> w) item.wordCount++;
       item.chapterCount = 1;
       item.author = "Văn bản TXT";
-      item.synopsis = collapseWhitespace(text.substr(0, 320));
+      item.synopsis = collapseWhitespace(truncateUtf8Bytes(text, 320));
       if (item.synopsis.empty()) item.synopsis = "Tệp TXT trong thư mục " + folderName;
     } else if (fmt == BookFormat::PDF) {
       item.author = "Tài liệu PDF";
@@ -1414,7 +1471,10 @@ std::vector<BookItem> BookStore::scanBooksDirectory(const std::vector<BookItem>&
     }
     arr.push_back(std::move(j));
   }
-  writeJsonAtomic(cacheFile_, {{"version", 2}, {"books", arr}});
+  {
+    std::lock_guard<std::mutex> lock(cacheFileMtx_);
+    writeJsonAtomic(cacheFile_, {{"version", 3}, {"books", arr}});
+  }
 
   {
     std::lock_guard<std::mutex> lock(indexMtx_);
@@ -1428,55 +1488,61 @@ namespace {
 
 std::vector<BookItem> parseCachedBooks(const json& cacheJson) {
   std::vector<BookItem> out;
-  if (cacheJson.value("version", 1) < 2) return out;
+  if (!cacheJson.is_object()) return out;
+  if (jInt(cacheJson, "version", 1) < 3) return out;
   if (!cacheJson.contains("books") || !cacheJson["books"].is_array()) return out;
   for (const auto& j : cacheJson["books"]) {
+    if (!j.is_object()) continue;
     BookItem b;
-    b.id = j.value("id", "");
-    b.relPath = j.value("relPath", "");
-    b.mtimeMs = j.value("mtimeMs", int64_t(0));
-    b.fileSize = j.value("size", int64_t(0));
-    b.title = j.value("title", "");
-    b.author = j.value("author", "");
-    b.folderId = j.value("folderId", "root_books");
-    b.folderName = j.value("folderName", "Thư mục gốc");
-    b.filePath = j.value("filePath", "");
-    std::string fmt = j.value("format", "TXT");
+    b.id = jStr(j, "id");
+    b.relPath = jStr(j, "relPath");
+    b.mtimeMs = jI64(j, "mtimeMs", 0);
+    b.fileSize = jI64(j, "size", 0);
+    b.title = jStr(j, "title");
+    b.author = jStr(j, "author");
+    b.folderId = jStr(j, "folderId", "root_books");
+    b.folderName = jStr(j, "folderName", "Thư mục gốc");
+    b.filePath = jStr(j, "filePath");
+    std::string fmt = jStr(j, "format", "TXT");
     if (fmt == "EPUB") b.format = BookFormat::EPUB;
     else if (fmt == "CBZ") b.format = BookFormat::CBZ;
     else if (fmt == "PDF") b.format = BookFormat::PDF;
     else b.format = BookFormat::TXT;
-    b.coverImagePath = j.value("coverImagePath", "");
-    b.synopsis = j.value("synopsis", "");
-    b.totalPages = std::max(1, j.value("totalPages", 1));
-    b.chapterCount = std::max(1, j.value("chapterCount", 1));
-    b.charCount = j.value("charCount", int64_t(0));
-    b.wordCount = j.value("wordCount", int64_t(0));
-    b.needsPdfMeta = j.value("needsPdfMeta", false);
+    b.coverImagePath = jStr(j, "coverImagePath");
+    b.synopsis = jStr(j, "synopsis");
+    b.totalPages = std::max(1, jInt(j, "totalPages", 1));
+    b.chapterCount = std::max(1, jInt(j, "chapterCount", 1));
+    b.charCount = jI64(j, "charCount", 0);
+    b.wordCount = jI64(j, "wordCount", 0);
+    b.needsPdfMeta = jBool(j, "needsPdfMeta", false);
     if (j.contains("palette") && j["palette"].is_array() && j["palette"].size() >= 11) {
       const auto& p = j["palette"];
       b.fallbackStyle.bg = {
-        p[0].get<uint8_t>(), p[1].get<uint8_t>(), p[2].get<uint8_t>(), 255
+        jValU8(p[0], 0x2c), jValU8(p[1], 0x3e), jValU8(p[2], 0x35), 255
       };
       b.fallbackStyle.accent = {
-        p[3].get<uint8_t>(), p[4].get<uint8_t>(), p[5].get<uint8_t>(), 255
+        jValU8(p[3], 0xd9), jValU8(p[4], 0xa4), jValU8(p[5], 0x41), 255
       };
-      b.fallbackStyle.motif = static_cast<FallbackMotif>(p[6].get<int>());
+      int motifIdx = p[6].is_number() ? std::clamp(static_cast<int>(std::llround(p[6].get<double>())), 0, 4) : 0;
+      b.fallbackStyle.motif = static_cast<FallbackMotif>(motifIdx);
       b.ambientColor = {
-        p[7].get<uint8_t>(), p[8].get<uint8_t>(), p[9].get<uint8_t>(), p[10].get<uint8_t>()
+        jValU8(p[7], 56), jValU8(p[8], 189), jValU8(p[9], 248), jValU8(p[10], 72)
       };
     }
     if (j.contains("pdfMeta") && j["pdfMeta"].is_object()) {
       const auto& m = j["pdfMeta"];
-      b.pdfMeta.subject = m.value("subject", "");
-      b.pdfMeta.keywords = m.value("keywords", "");
-      b.pdfMeta.creator = m.value("creator", "");
-      b.pdfMeta.producer = m.value("producer", "");
-      b.pdfMeta.version = m.value("version", "");
+      b.pdfMeta.subject = jStr(m, "subject");
+      b.pdfMeta.keywords = jStr(m, "keywords");
+      b.pdfMeta.creator = jStr(m, "creator");
+      b.pdfMeta.producer = jStr(m, "producer");
+      b.pdfMeta.version = jStr(m, "version");
     }
     if (j.contains("pdfChapters") && j["pdfChapters"].is_array()) {
       for (const auto& c : j["pdfChapters"]) {
-        b.pdfChapters.push_back({c.value("title", ""), c.value("pageIdx", 0)});
+        if (!c.is_object()) continue;
+        std::string ct = jStr(c, "title");
+        int cIdx = jInt(c, "pageIdx", 0);
+        if (!ct.empty()) b.pdfChapters.push_back({std::move(ct), std::max(0, cIdx)});
       }
     }
     if (!b.id.empty() && !b.filePath.empty()) {
@@ -1487,22 +1553,23 @@ std::vector<BookItem> parseCachedBooks(const json& cacheJson) {
 }
 
 void applyProgress(std::vector<BookItem>& books, const json& progJson) {
-  if (!progJson.contains("books") || !progJson["books"].is_object()) return;
+  if (!progJson.is_object() || !progJson.contains("books") || !progJson["books"].is_object()) return;
   const auto& map = progJson["books"];
   for (auto& b : books) {
-    if (!map.contains(b.id)) continue;
+    if (!map.contains(b.id) || !map[b.id].is_object()) continue;
     const auto& s = map[b.id];
     int total = std::max(1, b.totalPages);
-    int rawPage = std::max(0, s.value("currentPage", 0));
+    int rawPage = std::max(0, jInt(s, "currentPage", 0));
     b.currentPage = b.needsPdfMeta ? rawPage : std::min(total - 1, rawPage);
-    b.hasOpened = s.value("hasOpened", false) || rawPage > 0;
-    b.lastOpenedAt = s.value("lastOpenedAt", int64_t(0));
-    b.readingSeconds = std::max<int64_t>(0, s.value("readingSeconds", int64_t(0)));
-    b.favorite = s.value("favorite", false);
+    b.hasOpened = jBool(s, "hasOpened", false) || rawPage > 0;
+    b.lastOpenedAt = jI64(s, "lastOpenedAt", 0);
+    b.readingSeconds = std::max<int64_t>(0, jI64(s, "readingSeconds", 0));
+    b.favorite = jBool(s, "favorite", false);
     if (s.contains("bookmarks") && s["bookmarks"].is_array()) {
       b.bookmarks.clear();
       for (const auto& p : s["bookmarks"]) {
-        int pi = p.get<int>();
+        if (!p.is_number()) continue;
+        int pi = static_cast<int>(std::llround(p.get<double>()));
         if (pi >= 0 && (b.needsPdfMeta || pi < total)) {
           b.bookmarks.push_back(pi);
         }
@@ -1517,48 +1584,46 @@ PersistedStateBundle parseSettingsBundle(const json& sj) {
   out.hasSaved = true;
   if (sj.contains("settings") && sj["settings"].is_object()) {
     const auto& s = sj["settings"];
-    out.settings.sfxEnabled = s.value("sfxEnabled", out.settings.sfxEnabled);
-    out.settings.sfxVolume = s.value("sfxVolume", out.settings.sfxVolume);
-    out.settings.showHints = s.value("showHints", out.settings.showHints);
-    std::string sortId = s.value("sortBy", "default");
+    out.settings.sfxEnabled = jBool(s, "sfxEnabled", out.settings.sfxEnabled);
+    out.settings.sfxVolume = std::clamp(jFlt(s, "sfxVolume", out.settings.sfxVolume), 0.0f, 1.0f);
+    out.settings.showHints = jBool(s, "showHints", out.settings.showHints);
+    std::string sortId = jStr(s, "sortBy", "default");
     for (int i = 0; i < 9; ++i) {
       if (getSortModes()[i].id == sortId) out.settings.sortBy = getSortModes()[i].mode;
     }
-    std::string pt = s.value("pageTurnMode", "curl");
+    std::string pt = jStr(s, "pageTurnMode", "curl");
     if (pt == "fade") out.settings.pageTurnMode = PageTurnMode::Fade;
     else if (pt == "slide") out.settings.pageTurnMode = PageTurnMode::Slide;
     else if (pt == "instant") out.settings.pageTurnMode = PageTurnMode::Instant;
     else out.settings.pageTurnMode = PageTurnMode::Curl;
 
-    std::string th = s.value("readerTheme", "sepia");
+    std::string th = jStr(s, "readerTheme", "sepia");
     if (th == "paper") out.settings.readerTheme = ReaderTheme::Paper;
     else if (th == "slate") out.settings.readerTheme = ReaderTheme::Slate;
     else if (th == "midnight") out.settings.readerTheme = ReaderTheme::Midnight;
     else if (th == "matcha") out.settings.readerTheme = ReaderTheme::Matcha;
     else out.settings.readerTheme = ReaderTheme::Sepia;
 
-    out.settings.fontSize = std::max(13, std::min(24, s.value("fontSize", 16)));
-    out.settings.lineHeight = s.value("lineHeight", 1.65f);
-    out.settings.brightness = std::max(20, std::min(100, s.value("brightness", 100)));
-    out.settings.warmth = std::max(0, std::min(65, s.value("warmth", 12)));
-    out.settings.uiBrightness = std::max(60, std::min(160, s.value("uiBrightness", 100)));
-    out.settings.uiTone = std::max(-50, std::min(50, s.value("uiTone", 0)));
-    out.settings.twoPageSpread = s.value("twoPageSpread", true);
-    int rot = s.value("rotation", 0);
+    out.settings.fontSize = std::clamp(jInt(s, "fontSize", 16), 13, 24);
+    out.settings.lineHeight = std::clamp(jFlt(s, "lineHeight", 1.65f), 1.1f, 2.5f);
+    out.settings.brightness = std::clamp(jInt(s, "brightness", 100), 20, 100);
+    out.settings.warmth = std::clamp(jInt(s, "warmth", 12), 0, 65);
+    out.settings.uiBrightness = std::clamp(jInt(s, "uiBrightness", 100), 60, 160);
+    out.settings.uiTone = std::clamp(jInt(s, "uiTone", 0), -50, 50);
+    out.settings.twoPageSpread = jBool(s, "twoPageSpread", true);
+    int rot = jInt(s, "rotation", 0);
     if (rot == 90 || rot == 180 || rot == 270) out.settings.rotation = rot;
-    out.settings.fontSerif = s.value("fontFamily", std::string("serif")) == "serif";
+    out.settings.fontSerif = (jStr(s, "fontFamily", "serif") == "serif");
   }
-  out.activeFolder = sj.value("activeFolder", "all");
-  std::string vm = sj.value("viewMode", "coverflow");
+  out.activeFolder = jStr(sj, "activeFolder", "all");
+  std::string vm = jStr(sj, "viewMode", "coverflow");
   for (int i = 0; i < 8; ++i) {
     if (getViewModes()[i].id == vm) out.viewMode = getViewModes()[i].mode;
   }
-  out.selectedIndex = std::max(0, sj.value("selectedIndex", 0));
-  if (sj.contains("activeBookId") && sj["activeBookId"].is_string()) {
-    out.activeBookId = sj["activeBookId"].get<std::string>();
-  }
-  out.sphereTilt = sj.value("sphereTilt", 0.0f);
-  out.showReaderHud = sj.value("showReaderHud", false);
+  out.selectedIndex = std::max(0, jInt(sj, "selectedIndex", 0));
+  out.activeBookId = jStr(sj, "activeBookId");
+  out.sphereTilt = jFlt(sj, "sphereTilt", 0.0f);
+  out.showReaderHud = jBool(sj, "showReaderHud", false);
   return out;
 }
 
@@ -1568,11 +1633,15 @@ PersistedStateBundle BookStore::loadInitial(std::vector<BookItem>& outBooks,
                                             std::vector<FolderTab>& outFolders,
                                             bool& outFirstScan) {
   json sj = readJsonSafe(settingsFile_, json::object());
-  json pj = readJsonSafe(progressFile_, json());
-  if (pj.is_null() || pj.empty()) pj = readJsonSafe(backupProgressFile_, json::object());
+  json pj = readJsonSafe(progressFile_, json::object());
+  if (!pj.is_object() || pj.empty()) pj = readJsonSafe(backupProgressFile_, json::object());
   PersistedStateBundle bundle = parseSettingsBundle(sj);
 
-  json cj = readJsonSafe(cacheFile_, json());
+  json cj = json::object();
+  {
+    std::lock_guard<std::mutex> lock(cacheFileMtx_);
+    cj = readJsonSafe(cacheFile_, json::object());
+  }
   std::vector<BookItem> rawBooks = parseCachedBooks(cj);
   outFirstScan = false;
   if (rawBooks.empty()) {
@@ -1595,9 +1664,13 @@ PersistedStateBundle BookStore::loadInitial(std::vector<BookItem>& outBooks,
 void BookStore::rescan(std::vector<BookItem>& ioBooks,
                        std::vector<FolderTab>& outFolders,
                        int& outFolderCount) {
-  json pj = readJsonSafe(progressFile_, json());
-  if (pj.is_null() || pj.empty()) pj = readJsonSafe(backupProgressFile_, json::object());
-  json cj = readJsonSafe(cacheFile_, json());
+  json pj = readJsonSafe(progressFile_, json::object());
+  if (!pj.is_object() || pj.empty()) pj = readJsonSafe(backupProgressFile_, json::object());
+  json cj = json::object();
+  {
+    std::lock_guard<std::mutex> lock(cacheFileMtx_);
+    cj = readJsonSafe(cacheFile_, json::object());
+  }
   std::vector<BookItem> prevList = parseCachedBooks(cj);
   std::vector<BookItem> rawBooks = scanBooksDirectory(prevList);
   applyProgress(rawBooks, pj);
@@ -1655,7 +1728,8 @@ void BookStore::saveState(const PersistedStateBundle& bundle,
 
 bool BookStore::loadBookPages(BookItem& book) {
   if (book.pagesLoaded && !book.pages.empty()) return true;
-  if (!isContainedPath(booksDir_, book.filePath) || !fs::exists(book.filePath)) return false;
+  std::error_code ec;
+  if (!isContainedPath(booksDir_, book.filePath) || !fs::exists(book.filePath, ec)) return false;
 
   if (book.format == BookFormat::EPUB) {
     auto epub = parseEpub(book.filePath, true);
@@ -2019,8 +2093,9 @@ void BookStore::workerLoop() {
             fz_drop_outline(ctx, outline);
           }
 
+          std::error_code ec;
           fs::path thumbDst = fs::path(thumbsDir_) / (job.bookId + ".jpg");
-          if (!fs::exists(thumbDst)) {
+          if (!fs::exists(thumbDst, ec)) {
             page1 = fz_load_page(ctx, doc, 0);
             fz_rect b = fz_bound_page(ctx, page1);
             float scale = std::max(0.25f, std::min(2.0f, 300.0f / std::max(1.0f, b.x1 - b.x0)));
@@ -2055,36 +2130,40 @@ void BookStore::workerLoop() {
         fz_catch(ctx) {}
 
         // Update cache.json entry safely
-        json cj = readJsonSafe(cacheFile_, {{"version", 2}, {"books", json::array()}});
-        if (cj.contains("books") && cj["books"].is_array()) {
-          for (auto& bj : cj["books"]) {
-            if (bj.value("id", "") == job.bookId) {
-              bj["totalPages"] = upd.totalPages;
-              bj["needsPdfMeta"] = false;
-              if (!upd.title.empty()) bj["title"] = upd.title;
-              if (!upd.author.empty()) bj["author"] = upd.author;
-              if (!upd.coverImagePath.empty() && bj.value("coverImagePath", "").empty()) {
-                bj["coverImagePath"] = upd.coverImagePath;
+        {
+          std::lock_guard<std::mutex> lock(cacheFileMtx_);
+          json cj = readJsonSafe(cacheFile_, {{"version", 3}, {"books", json::array()}});
+          if (cj.is_object() && cj.contains("books") && cj["books"].is_array()) {
+            for (auto& bj : cj["books"]) {
+              if (!bj.is_object()) continue;
+              if (jStr(bj, "id") == job.bookId) {
+                bj["totalPages"] = upd.totalPages;
+                bj["needsPdfMeta"] = false;
+                if (!upd.title.empty()) bj["title"] = upd.title;
+                if (!upd.author.empty()) bj["author"] = upd.author;
+                if (!upd.coverImagePath.empty() && jStr(bj, "coverImagePath").empty()) {
+                  bj["coverImagePath"] = upd.coverImagePath;
+                }
+                if (!upd.pdfChapters.empty()) {
+                  bj["chapterCount"] = upd.pdfChapters.size();
+                  json ch = json::array();
+                  for (const auto& c : upd.pdfChapters) ch.push_back({{"title", c.title}, {"pageIdx", c.pageIdx}});
+                  bj["pdfChapters"] = ch;
+                }
+                if (upd.pdfMeta.hasAny()) {
+                  bj["pdfMeta"] = {
+                    {"subject", upd.pdfMeta.subject},
+                    {"keywords", upd.pdfMeta.keywords},
+                    {"creator", upd.pdfMeta.creator},
+                    {"producer", upd.pdfMeta.producer},
+                    {"version", upd.pdfMeta.version},
+                  };
+                }
+                break;
               }
-              if (!upd.pdfChapters.empty()) {
-                bj["chapterCount"] = upd.pdfChapters.size();
-                json ch = json::array();
-                for (const auto& c : upd.pdfChapters) ch.push_back({{"title", c.title}, {"pageIdx", c.pageIdx}});
-                bj["pdfChapters"] = ch;
-              }
-              if (upd.pdfMeta.hasAny()) {
-                bj["pdfMeta"] = {
-                  {"subject", upd.pdfMeta.subject},
-                  {"keywords", upd.pdfMeta.keywords},
-                  {"creator", upd.pdfMeta.creator},
-                  {"producer", upd.pdfMeta.producer},
-                  {"version", upd.pdfMeta.version},
-                };
-              }
-              break;
             }
+            writeJsonAtomic(cacheFile_, cj);
           }
-          writeJsonAtomic(cacheFile_, cj);
         }
 
         std::lock_guard<std::mutex> lock(outMtx_);
