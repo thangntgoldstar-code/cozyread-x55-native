@@ -171,6 +171,9 @@ void App::markNeedsRender(float burstSec) {
   if (burstSec > interactionBurstSec_) {
     interactionBurstSec_ = burstSec;
   }
+  if (interactionBurstSec_ > 0.0f) {
+    burstArmed_ = true;
+  }
 }
 
 bool App::needsContinuousRender() const {
@@ -379,6 +382,9 @@ void App::prefetchReaderPages(const BookItem& book) {
 void App::showToast(const std::string& msg, float durationSec) {
   toastText_ = msg;
   toastTimer_ = durationSec;
+  if (toastTimer_ > 0.0f) {
+    toastArmed_ = true;
+  }
 }
 
 PersistedStateBundle App::buildStateBundle() const {
@@ -964,6 +970,7 @@ void App::handleButton(HandheldButton rawBtn) {
   }
   lastPressedBtn_ = rawBtn;
   sinceLastPressSec_ = 0.0f;
+  pressArmed_ = true;
 
   // 1. READER MODE INPUTS
   if (BookItem* ab = findBookById(activeBookId_)) {
@@ -1142,6 +1149,7 @@ void App::handleButton(HandheldButton rawBtn) {
       pendingTrigActive_ = true;
       pendingTrigBtn_ = btn;
       pendingTrigElapsed_ = 0.0f;
+      trigArmed_ = true;
     } else if (btn == HandheldButton::R3) {
       cycleZoom();
     } else if (btn == HandheldButton::X) {
@@ -1439,8 +1447,14 @@ void App::update(float realDt) {
   float wallDt = std::clamp(realDt, 0.0f, 2.0f);
   float dt = std::clamp(realDt, 0.001f, 0.05f);
   timeSec_ += wallDt;
-  sinceLastPressSec_ += dt;
-  if (interactionBurstSec_ > 0.0f) {
+  if (pressArmed_) {
+    pressArmed_ = false;
+  } else {
+    sinceLastPressSec_ += wallDt;
+  }
+  if (burstArmed_) {
+    burstArmed_ = false;
+  } else if (interactionBurstSec_ > 0.0f) {
     interactionBurstSec_ = std::max(0.0f, interactionBurstSec_ - wallDt);
   }
 
@@ -1556,27 +1570,35 @@ void App::update(float realDt) {
 
   // Pending single L2/R2 delayed trigger vs simultaneous L2+R2 bookmark chord
   if (pendingTrigActive_) {
-    pendingTrigElapsed_ += dt;
-    if (pendingTrigElapsed_ >= 0.115f) {
-      pendingTrigActive_ = false;
-      HandheldButton fired = pendingTrigBtn_;
-      if (!activeBookId_.empty()) {
-        int delta = (fired == HandheldButton::R2) ? 5 : -5;
-        settings_.brightness = std::clamp(settings_.brightness + delta, 20, 100);
-        sfx_.playToggle();
-        showToast("Độ sáng: " + std::to_string(settings_.brightness) + "%");
-        markNeedsRender(0.20f);
-        markDirtySave();
+    if (trigArmed_) {
+      trigArmed_ = false;
+    } else {
+      pendingTrigElapsed_ += wallDt;
+      if (pendingTrigElapsed_ >= 0.115f) {
+        pendingTrigActive_ = false;
+        HandheldButton fired = pendingTrigBtn_;
+        if (!activeBookId_.empty()) {
+          int delta = (fired == HandheldButton::R2) ? 5 : -5;
+          settings_.brightness = std::clamp(settings_.brightness + delta, 20, 100);
+          sfx_.playToggle();
+          showToast("Độ sáng: " + std::to_string(settings_.brightness) + "%");
+          markNeedsRender(0.20f);
+          markDirtySave();
+        }
       }
     }
   }
 
   if (toastTimer_ > 0.0f) {
-    toastTimer_ -= wallDt;
-    if (toastTimer_ <= 0.0f) {
-      toastTimer_ = 0.0f;
-      toastText_.clear();
-      frameDirty_ = true;
+    if (toastArmed_) {
+      toastArmed_ = false;
+    } else {
+      toastTimer_ -= wallDt;
+      if (toastTimer_ <= 0.0f) {
+        toastTimer_ = 0.0f;
+        toastText_.clear();
+        frameDirty_ = true;
+      }
     }
   }
 

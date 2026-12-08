@@ -169,8 +169,10 @@ private:
   bool pendingTrigActive_ = false;
   HandheldButton pendingTrigBtn_ = HandheldButton::L2;
   float pendingTrigElapsed_ = 0.0f;
+  bool trigArmed_ = false;
   HandheldButton lastPressedBtn_ = HandheldButton::COUNT;
   float sinceLastPressSec_ = 1.0f;
+  bool pressArmed_ = false;
 
   // Active reading session timer & persistence debounce
   float readingAccumSec_ = 0.0f;
@@ -185,6 +187,8 @@ private:
   float statsPollTimer_ = 0.0f;
   bool frameDirty_ = true;
   float interactionBurstSec_ = 0.5f;
+  bool burstArmed_ = false;
+  bool toastArmed_ = false;
 };
 
 } // namespace cozy

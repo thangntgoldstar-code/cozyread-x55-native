@@ -230,10 +230,11 @@ int main(int argc, char** argv) {
   while (running && !app.shouldQuit()) {
     SDL_Event ev;
     bool hasQueuedEv = false;
-    if (!app.needsContinuousRender() &&
-        heldDpad == cozy::HandheldButton::COUNT &&
-        activeAnalogDir == cozy::HandheldButton::COUNT) {
-      int waitMs = app.recommendedWaitMs();
+    if (!app.needsContinuousRender()) {
+      int waitMs = (heldDpad == cozy::HandheldButton::COUNT &&
+                    activeAnalogDir == cozy::HandheldButton::COUNT)
+                       ? app.recommendedWaitMs()
+                       : 12;
       if (waitMs > 0) {
         hasQueuedEv = (SDL_WaitEventTimeout(&ev, waitMs) != 0);
       }
@@ -242,8 +243,9 @@ int main(int argc, char** argv) {
     uint64_t curCounter = SDL_GetPerformanceCounter();
     float realDt = static_cast<float>((curCounter - prevCounter) / perfFreq);
     prevCounter = curCounter;
-    realDt = std::clamp(realDt, 0.001f, 2.0f);
+    realDt = std::clamp(realDt, 0.0f, 2.0f);
     float dt = std::min(realDt, 0.05f);
+    bool dpadJustPressed = false;
 
     while (hasQueuedEv || SDL_PollEvent(&ev)) {
       hasQueuedEv = false;
@@ -296,6 +298,7 @@ int main(int argc, char** argv) {
               heldDpad = btn;
               heldDpadTime = 0.0f;
               heldDpadRepeat = 0.0f;
+              dpadJustPressed = true;
             }
           }
           break;
@@ -342,6 +345,7 @@ int main(int argc, char** argv) {
                 heldDpad = btn;
                 heldDpadTime = 0.0f;
                 heldDpadRepeat = 0.0f;
+                dpadJustPressed = true;
               }
             }
           }
@@ -367,11 +371,17 @@ int main(int argc, char** argv) {
             else if (ev.jhat.value & SDL_HAT_LEFT) btn = cozy::HandheldButton::LEFT;
             else if (ev.jhat.value & SDL_HAT_RIGHT) btn = cozy::HandheldButton::RIGHT;
             if (btn != cozy::HandheldButton::COUNT) {
-              app.onButtonDown(btn);
-              heldDpad = btn;
-              heldDpadTime = 0.0f;
-              heldDpadRepeat = 0.0f;
+              if (btn != heldDpad) {
+                app.onButtonDown(btn);
+                heldDpad = btn;
+                heldDpadTime = 0.0f;
+                heldDpadRepeat = 0.0f;
+                dpadJustPressed = true;
+              }
             } else {
+              if (heldDpad != cozy::HandheldButton::COUNT) {
+                app.onButtonUp(heldDpad);
+              }
               heldDpad = cozy::HandheldButton::COUNT;
             }
           }
@@ -411,7 +421,7 @@ int main(int argc, char** argv) {
     }
 
     // D-Pad gentle hold repeat after initial 300ms delay
-    if (heldDpad != cozy::HandheldButton::COUNT) {
+    if (heldDpad != cozy::HandheldButton::COUNT && !dpadJustPressed) {
       heldDpadTime += dt;
       if (heldDpadTime >= 0.30f) {
         heldDpadRepeat += dt;

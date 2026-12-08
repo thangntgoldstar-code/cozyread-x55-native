@@ -92,16 +92,36 @@ float smoothExpDecay(float cur, float target, float speed, float dt) {
   return cur + (target - cur) * f;
 }
 
+constexpr int kMaxOrbitalVisible = 13;
+
 SphereBookPose computeSphereTargetPose(int i, int count, int safeIdx, float sphereTilt) {
   float rel = static_cast<float>(i - safeIdx);
   while (rel > count * 0.5f) rel -= static_cast<float>(count);
   while (rel < -count * 0.5f) rel += static_cast<float>(count);
 
+  int visibleSlots = std::min(count, kMaxOrbitalVisible);
+  int halfSpan = (visibleSlots - 1) / 2;
+  bool inWindow = (count <= kMaxOrbitalVisible) ||
+                  (std::fabs(rel) <= static_cast<float>(halfSpan) + 0.01f);
+
   bool isCenter = (i == safeIdx);
-  float theta = (rel / static_cast<float>(std::max(1, count))) * NVG_PI * 2.0f;
   float lat = isCenter ? 0.0f : std::sin(i * 1.9f + sphereTilt * 0.5f) * 0.65f;
   constexpr float Rx = 236.0f;
   constexpr float Ry = 84.0f;
+
+  if (!inWindow) {
+    SphereBookPose p;
+    p.x = 0.0f;
+    p.y = std::sin(lat) * Ry;
+    p.scale = 0.36f;
+    p.opacity = 0.0f;
+    p.zOrder = 0.0f;
+    p.centerBlend = 0.0f;
+    p.reflOpacity = 0.0f;
+    return p;
+  }
+
+  float theta = (rel / static_cast<float>(std::max(1, visibleSlots))) * NVG_PI * 2.0f;
   float orbX = std::sin(theta) * std::cos(lat) * Rx;
   float orbY = std::sin(lat) * Ry;
   float orbZ = isCenter ? 1.0f : (std::cos(theta) * std::cos(lat));
@@ -604,11 +624,22 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
       }
     } else if (ctx.viewMode == LibraryViewMode::Ring) {
       float cy = mainMidY - 22.0f + stageTy;
+      int visibleSlots = std::min(count, kMaxOrbitalVisible);
+      constexpr float maxRel = 6.5f;
       for (int i = 0; i < count; ++i) {
         float rel = static_cast<float>(i) - anim_.animSelectedIdx;
         while (rel > count * 0.5f) rel -= count;
         while (rel < -count * 0.5f) rel += count;
-        float angle = (rel / std::max(1, count)) * NVG_PI * 2.0f;
+
+        float edgeFade = 1.0f;
+        if (count > kMaxOrbitalVisible) {
+          float absR = std::fabs(rel);
+          if (absR > maxRel) continue;
+          edgeFade = std::clamp((maxRel - absR) / 0.5f, 0.0f, 1.0f);
+          if (edgeFade <= 0.005f) continue;
+        }
+
+        float angle = (rel / std::max(1, visibleSlots)) * NVG_PI * 2.0f;
         constexpr float Rx = 245.0f;
         constexpr float Rz = 140.0f;
         float x = std::sin(angle) * Rx;
@@ -617,7 +648,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
         bool isCenter = (i == safeIdx);
         float sc = (0.54f + depthNorm * 0.54f) * stageScale;
         float y = (1.0f - depthNorm) * -18.0f;
-        float op = (0.36f + depthNorm * 0.64f) * stageAlpha;
+        float op = (0.36f + depthNorm * 0.64f) * stageAlpha * edgeFade;
         float ry = -std::sin(angle) * 32.0f;
 
         CardDrawSpec spec;
@@ -640,8 +671,8 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
           spec.glowRadius = 28.0f;
           spec.glowColor = {56, 189, 248, 153};
         }
-        spec.drawReflection = (depthNorm > 0.45f);
-        spec.reflectionOpacity = 0.88f;
+        spec.drawReflection = (depthNorm > 0.45f) && (edgeFade > 0.02f);
+        spec.reflectionOpacity = 0.88f * edgeFade;
         spec.zOrder = depthNorm * 50.0f;
         cards.push_back(spec);
       }
@@ -708,6 +739,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
         SphereBookPose pose = (itPose != anim_.sphereCurPoses.end())
                                   ? itPose->second
                                   : computeSphereTargetPose(i, count, safeIdx, anim_.animSphereTilt);
+        if (pose.opacity <= 0.005f) continue;
         float cBlend = std::clamp(pose.centerBlend, 0.0f, 1.0f);
 
         CardDrawSpec spec;
