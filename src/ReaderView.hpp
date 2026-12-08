@@ -127,6 +127,7 @@ private:
   float turnElapsed_ = 1.0f;
   bool turnRunning_ = false;
   bool turnNeedsCapture_ = false;
+  bool turnNeedsNewRefresh_ = false;
   int capturedFromPage_ = 0;
   int capturedToPage_ = 0;
 

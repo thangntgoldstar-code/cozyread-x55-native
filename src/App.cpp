@@ -198,7 +198,7 @@ bool App::needsContinuousRender() const {
 }
 
 int App::recommendedWaitMs() const {
-  if (needsContinuousRender()) return 0;
+  if (frameDirty_ || needsContinuousRender()) return 0;
   if (!isInReader() && !battery_.charging && battery_.level <= 15) {
     return 100; // gentle 10Hz pulse only when low battery warning is shown
   }
@@ -1453,6 +1453,7 @@ void App::handleButton(HandheldButton rawBtn) {
 }
 
 void App::update(float realDt) {
+  bool wasAnimating = needsContinuousRender();
   float wallDt = std::clamp(realDt, 0.0f, 2.0f);
   float dt = std::clamp(realDt, 0.001f, 0.05f);
   timeSec_ += wallDt;
@@ -1711,6 +1712,10 @@ void App::update(float realDt) {
                  settingsOpen_,
                  exitConfirmOpen_,
                  bookOpenAnimElapsed_);
+
+  if (wasAnimating && !needsContinuousRender()) {
+    frameDirty_ = true;
+  }
 }
 
 void App::render() {

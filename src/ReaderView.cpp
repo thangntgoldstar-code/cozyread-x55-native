@@ -436,6 +436,9 @@ int ReaderView::ensureSepiaPaperTexture(NVGcontext* vg) {
 
 void ReaderView::invalidateSpreadCache() {
   curCacheSig_.clear();
+  if (turnRunning_) {
+    turnNeedsNewRefresh_ = true;
+  }
 }
 
 void ReaderView::update(float dt, const Gfx& gfx, const ReaderRenderContext& ctx) {
@@ -447,6 +450,8 @@ void ReaderView::update(float dt, const Gfx& gfx, const ReaderRenderContext& ctx
     animPanX_ = ctx.panX;
     animPanY_ = ctx.panY;
     turnRunning_ = false;
+    turnNeedsCapture_ = false;
+    turnNeedsNewRefresh_ = false;
     activeTurnKey_ = ctx.turnAnimKey;
     curCacheSig_.clear();
     tocScrollY_ = 0.0f;
@@ -480,6 +485,7 @@ void ReaderView::update(float dt, const Gfx& gfx, const ReaderRenderContext& ctx
     int fromIdx = std::clamp(ctx.turnFromPage, 0, std::max(0, static_cast<int>(ctx.book.pages.size()) - 1));
     lateRevealAlpha_ = 1.0f;
     wasWaitingCurImg_ = false;
+    turnNeedsNewRefresh_ = false;
     if (fromIdx != curIdx && ctx.settings.pageTurnMode != PageTurnMode::Instant) {
       turnRunning_ = true;
       turnNeedsCapture_ = true;
@@ -1012,6 +1018,7 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
   // Capture turning snapshots once when turn starts — each uses its OWN independent edge profile!
   if (turnRunning_ && turnNeedsCapture_) {
     turnNeedsCapture_ = false;
+    turnNeedsNewRefresh_ = false;
     bool oldEdge = false;
     ColorRGBA oldPageBg = computeTargetImageBg(gfx, ctx.book, capturedFromPage_, ctx.settings, theme, false, oldEdge);
     ColorRGBA oldSpreadBg = (isImageBook && ctx.settings.imageBgEdgeMatch && oldEdge) ? oldPageBg : theme.pageBg;
@@ -1021,6 +1028,13 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
 
     renderSpreadToFbo(gfx, store, oldFbo_, oldFboW_, oldFboH_, ctx.book, capturedFromPage_,
                       spreadW, spreadH, ctx.settings, theme, oldSpreadBg, isPortrait, ctx.showHud, isImageBook);
+    renderSpreadToFbo(gfx, store, newFbo_, newFboW_, newFboH_, ctx.book, capturedToPage_,
+                      spreadW, spreadH, ctx.settings, theme, newSpreadBg, isPortrait, ctx.showHud, isImageBook);
+  } else if (turnRunning_ && turnNeedsNewRefresh_) {
+    turnNeedsNewRefresh_ = false;
+    bool newEdge = false;
+    ColorRGBA newPageBg = computeTargetImageBg(gfx, ctx.book, capturedToPage_, ctx.settings, theme, false, newEdge);
+    ColorRGBA newSpreadBg = (isImageBook && ctx.settings.imageBgEdgeMatch && newEdge) ? newPageBg : theme.pageBg;
     renderSpreadToFbo(gfx, store, newFbo_, newFboW_, newFboH_, ctx.book, capturedToPage_,
                       spreadW, spreadH, ctx.settings, theme, newSpreadBg, isPortrait, ctx.showHud, isImageBook);
   }
