@@ -204,6 +204,14 @@ int main(int argc, char** argv) {
   SDL_GL_GetDrawableSize(window, &fbW, &fbH);
   app.onViewportResized(fbW, fbH);
 
+  SDL_DisplayMode dispMode{};
+  int dispIdx = SDL_GetWindowDisplayIndex(window);
+  if (dispIdx >= 0 && SDL_GetCurrentDisplayMode(dispIdx, &dispMode) == 0 && dispMode.refresh_rate > 0) {
+    app.setDisplayRefreshHz(dispMode.refresh_rate);
+  } else {
+    app.setDisplayRefreshHz(60);
+  }
+
   bool l2TrigDown = false;
   bool r2TrigDown = false;
   cozy::HandheldButton heldDpad = cozy::HandheldButton::COUNT;
@@ -215,16 +223,30 @@ int main(int argc, char** argv) {
 
   uint64_t prevCounter = SDL_GetPerformanceCounter();
   const double perfFreq = static_cast<double>(SDL_GetPerformanceFrequency());
+  float fpsWindowSec = 0.0f;
+  int fpsFrameCount = 0;
 
   bool running = true;
   while (running && !app.shouldQuit()) {
-    uint64_t curCounter = SDL_GetPerformanceCounter();
-    float dt = static_cast<float>((curCounter - prevCounter) / perfFreq);
-    prevCounter = curCounter;
-    dt = std::clamp(dt, 0.001f, 0.05f);
-
     SDL_Event ev;
-    while (SDL_PollEvent(&ev)) {
+    bool hasQueuedEv = false;
+    if (!app.needsContinuousRender() &&
+        heldDpad == cozy::HandheldButton::COUNT &&
+        activeAnalogDir == cozy::HandheldButton::COUNT) {
+      int waitMs = app.recommendedWaitMs();
+      if (waitMs > 0) {
+        hasQueuedEv = (SDL_WaitEventTimeout(&ev, waitMs) != 0);
+      }
+    }
+
+    uint64_t curCounter = SDL_GetPerformanceCounter();
+    float realDt = static_cast<float>((curCounter - prevCounter) / perfFreq);
+    prevCounter = curCounter;
+    realDt = std::clamp(realDt, 0.001f, 2.0f);
+    float dt = std::min(realDt, 0.05f);
+
+    while (hasQueuedEv || SDL_PollEvent(&ev)) {
+      hasQueuedEv = false;
       switch (ev.type) {
         case SDL_QUIT:
           running = false;
@@ -445,10 +467,20 @@ int main(int argc, char** argv) {
       analogRepeatTimer = 0.0f;
     }
 
-    app.update(dt);
-    app.render();
+    app.update(realDt);
+    if (app.shouldRenderFrame()) {
+      app.render();
+      SDL_GL_SwapWindow(window);
+      fpsFrameCount++;
+    }
 
-    SDL_GL_SwapWindow(window);
+    fpsWindowSec += realDt;
+    if (fpsWindowSec >= 1.0f) {
+      int measuredFps = static_cast<int>(std::llround(static_cast<double>(fpsFrameCount) / fpsWindowSec));
+      app.setMeasuredUiFps(measuredFps);
+      fpsWindowSec = 0.0f;
+      fpsFrameCount = 0;
+    }
   }
 
   app.shutdown();

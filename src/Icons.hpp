@@ -62,7 +62,8 @@ enum class IconId {
   Gamepad2,
   MessageCircle,
   RefreshCw,
-  User
+  User,
+  Activity
 };
 
 // Draws exact 24x24 Lucide vector icon scaled to `size` at top-left (x, y)

@@ -1325,6 +1325,48 @@ ColorRGBA computeCoverAmbientColor(const uint8_t* rgba, int w, int h) {
   };
 }
 
+bool computePageEdgeColor(const uint8_t* rgba, int w, int h, ColorRGBA& outColor) {
+  if (!rgba || w <= 2 || h <= 2) return false;
+  int stripW = std::max(2, static_cast<int>(std::round(w * 0.06f)));
+  int stepY = std::max(1, h / 48);
+  int stepX = std::max(1, stripW / 6);
+
+  double sumR = 0.0, sumG = 0.0, sumB = 0.0;
+  uint64_t count = 0;
+
+  for (int y = 0; y < h; y += stepY) {
+    const size_t rowBase = static_cast<size_t>(y) * w * 4;
+    for (int x = 0; x < stripW; x += stepX) {
+      size_t iL = rowBase + static_cast<size_t>(x) * 4;
+      if (rgba[iL + 3] >= 128) {
+        sumR += rgba[iL + 0];
+        sumG += rgba[iL + 1];
+        sumB += rgba[iL + 2];
+        ++count;
+      }
+      int xr = w - 1 - x;
+      if (xr >= 0 && xr < w) {
+        size_t iR = rowBase + static_cast<size_t>(xr) * 4;
+        if (rgba[iR + 3] >= 128) {
+          sumR += rgba[iR + 0];
+          sumG += rgba[iR + 1];
+          sumB += rgba[iR + 2];
+          ++count;
+        }
+      }
+    }
+  }
+
+  if (count == 0) return false;
+  outColor = {
+    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(sumR / count)), 0, 255)),
+    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(sumG / count)), 0, 255)),
+    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(sumB / count)), 0, 255)),
+    255
+  };
+  return true;
+}
+
 } // namespace
 
 BookStore::~BookStore() {
@@ -1775,6 +1817,8 @@ PersistedStateBundle parseSettingsBundle(const json& sj) {
     int rot = jInt(s, "rotation", 0);
     if (rot == 90 || rot == 180 || rot == 270) out.settings.rotation = rot;
     out.settings.fontSerif = (jStr(s, "fontFamily", "serif") == "serif");
+    out.settings.imageBgEdgeMatch = (jStr(s, "imageBgMode", "theme") == "edge");
+    out.settings.showReaderStats = jBool(s, "showReaderStats", false);
   }
   out.activeFolder = jStr(sj, "activeFolder", "all");
   std::string vm = jStr(sj, "viewMode", "coverflow");
@@ -1863,6 +1907,8 @@ void BookStore::saveState(const PersistedStateBundle& bundle,
     {"twoPageSpread", bundle.settings.twoPageSpread},
     {"rotation", bundle.settings.rotation},
     {"fontFamily", bundle.settings.fontSerif ? "serif" : "sans"},
+    {"imageBgMode", bundle.settings.imageBgEdgeMatch ? "edge" : "theme"},
+    {"showReaderStats", bundle.settings.showReaderStats},
   };
   sj["activeFolder"] = bundle.activeFolder;
   sj["viewMode"] = getViewModes()[static_cast<int>(bundle.viewMode)].id;
@@ -2059,7 +2105,7 @@ void BookStore::requestImageDecode(const std::string& key, int targetWidth) {
 
   std::lock_guard<std::mutex> lock(jobMtx_);
   for (const auto& existing : jobQueue_) {
-    if (existing.key == key && existing.targetWidth == targetWidth) return;
+    if (existing.key == key) return;
   }
   // Prioritize active page renders ahead of background thumbnails/PDF meta
   if (job.kind == WorkerJob::Kind::PdfPage || job.kind == WorkerJob::Kind::CbzPage) {
@@ -2165,7 +2211,10 @@ void BookStore::workerLoop() {
             size_t sz = 0;
             void* ptr = mz_zip_reader_extract_to_heap(&zip, static_cast<mz_uint>(eidx), &sz, 0);
             if (ptr) {
-              img.ok = decodeImageBufferToRGBA(ctx, static_cast<const uint8_t*>(ptr), sz, 1600, img.width, img.height, img.rgba);
+              img.ok = decodeImageBufferToRGBA(ctx, static_cast<const uint8_t*>(ptr), sz, job.targetWidth, img.width, img.height, img.rgba);
+              if (img.ok) {
+                img.hasEdgeColor = computePageEdgeColor(img.rgba.data(), img.width, img.height, img.edgeColor);
+              }
               mz_free(ptr);
             }
           }
@@ -2209,6 +2258,7 @@ void BookStore::workerLoop() {
               }
             }
             img.ok = true;
+            img.hasEdgeColor = computePageEdgeColor(img.rgba.data(), img.width, img.height, img.edgeColor);
           }
         }
         fz_always(ctx) {
@@ -2398,6 +2448,98 @@ BatteryInfo BookStore::readBatterySysfs() {
     } catch (...) {}
   }
   return info;
+}
+
+void BookStore::readSystemStats(SystemStats& ioStats) {
+  // 1. CPU usage from /proc/stat delta
+  {
+    static std::mutex cpuMtx;
+    static uint64_t prevTotal = 0;
+    static uint64_t prevActive = 0;
+    std::ifstream ifs("/proc/stat");
+    std::string line;
+    if (ifs && std::getline(ifs, line)) {
+      if (line.rfind("cpu ", 0) == 0) {
+        std::istringstream iss(line.substr(4));
+        uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+        iss >> user >> nice >> sys >> idle >> iowait >> irq >> softirq >> steal;
+        uint64_t active = user + nice + sys + irq + softirq + steal;
+        uint64_t total = active + idle + iowait;
+        std::lock_guard<std::mutex> lock(cpuMtx);
+        if (prevTotal > 0 && total > prevTotal) {
+          uint64_t dTotal = total - prevTotal;
+          uint64_t dActive = (active >= prevActive) ? (active - prevActive) : 0;
+          int pct = static_cast<int>(std::llround((static_cast<double>(dActive) * 100.0) /
+                                                  static_cast<double>(dTotal)));
+          ioStats.cpuPct = std::clamp(pct, 0, 100);
+          ioStats.hasCpu = true;
+        }
+        prevTotal = total;
+        prevActive = active;
+      }
+    }
+  }
+
+  // 2. RAM usage from /proc/meminfo
+  {
+    std::ifstream ifs("/proc/meminfo");
+    if (ifs) {
+      int64_t totalKb = -1, availKb = -1, freeKb = -1, bufKb = 0, cacheKb = 0;
+      std::string key;
+      int64_t val = 0;
+      std::string unit;
+      while (ifs >> key >> val) {
+        std::getline(ifs, unit);
+        if (key == "MemTotal:") totalKb = val;
+        else if (key == "MemAvailable:") availKb = val;
+        else if (key == "MemFree:") freeKb = val;
+        else if (key == "Buffers:") bufKb = val;
+        else if (key == "Cached:") cacheKb = val;
+        if (totalKb >= 0 && availKb >= 0) break;
+      }
+      if (availKb < 0 && freeKb >= 0) availKb = freeKb + bufKb + cacheKb;
+      if (totalKb > 0 && availKb >= 0) {
+        ioStats.ramTotalMb = static_cast<int>(totalKb / 1024);
+        ioStats.ramUsedMb = std::max(0, static_cast<int>((totalKb - availKb) / 1024));
+        ioStats.hasMem = true;
+      }
+    }
+  }
+
+  // 3. SoC/CPU temperature from Linux thermal sysfs
+  {
+    std::error_code ec;
+    const std::string tzRoot = "/sys/class/thermal";
+    if (fs::exists(tzRoot, ec)) {
+      int preferredTemp = -1;
+      int fallbackMaxTemp = -1;
+      for (const auto& entry : fs::directory_iterator(tzRoot, ec)) {
+        std::string name = entry.path().filename().string();
+        if (name.rfind("thermal_zone", 0) != 0) continue;
+        std::string tStr = collapseWhitespace(readFileString((entry.path() / "temp").string()));
+        if (tStr.empty()) continue;
+        try {
+          long raw = std::stol(tStr);
+          int degC = (raw > 1000) ? static_cast<int>(std::llround(raw / 1000.0)) : static_cast<int>(raw);
+          if (degC < 5 || degC > 125) continue;
+          std::string zType = toLowerAscii(collapseWhitespace(readFileString((entry.path() / "type").string())));
+          if (zType.find("soc") != std::string::npos ||
+              zType.find("cpu") != std::string::npos ||
+              zType.find("gpu") != std::string::npos ||
+              zType.find("center") != std::string::npos) {
+            preferredTemp = std::max(preferredTemp, degC);
+          } else {
+            fallbackMaxTemp = std::max(fallbackMaxTemp, degC);
+          }
+        } catch (...) {}
+      }
+      int best = (preferredTemp > 0) ? preferredTemp : fallbackMaxTemp;
+      if (best > 0) {
+        ioStats.tempC = best;
+        ioStats.hasTemp = true;
+      }
+    }
+  }
 }
 
 std::vector<BookChapterEntry> BookStore::getBookChapters(const BookItem& book) {

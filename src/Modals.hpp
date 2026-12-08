@@ -19,6 +19,8 @@ public:
               bool exitOpen,
               float bookOpenElapsed);
 
+  bool isAnimating(bool settingsOpen, bool isRescanning) const;
+
   void renderSearchModal(Gfx& gfx,
                          const std::string& query,
                          const std::vector<const BookItem*>& results,
@@ -62,6 +64,8 @@ private:
   float infoScrollY_ = 0.0f;
   float copyScrollY_ = 0.0f;
   float settingsBodyH_ = 300.0f;
+  float settingsTargetBodyH_ = 300.0f;
+  float lastDt_ = 0.016f;
 };
 
 } // namespace cozy

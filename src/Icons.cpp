@@ -605,6 +605,17 @@ void drawIcon(NVGcontext* vg,
       quadTo(vg, 5, 15, 5, 19); lineTo(vg, 5, 21);
       nvgStroke(vg);
       break;
+
+    case IconId::Activity:
+      nvgBeginPath(vg);
+      moveTo(vg, 22, 12);
+      lineTo(vg, 18, 12);
+      lineTo(vg, 15, 21);
+      lineTo(vg, 9, 3);
+      lineTo(vg, 6, 12);
+      lineTo(vg, 2, 12);
+      nvgStroke(vg);
+      break;
   }
 
   nvgRestore(vg);

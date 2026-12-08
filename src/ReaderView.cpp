@@ -222,6 +222,8 @@ void ReaderView::update(float dt, const ReaderRenderContext& ctx) {
     activeTurnKey_ = ctx.turnAnimKey;
     curCacheSig_.clear();
     tocScrollY_ = 0.0f;
+    hasEdgeTarget_ = false;
+    hasAnimEdge_ = false;
   }
 
   // Smooth rotation shortest angle
@@ -237,8 +239,20 @@ void ReaderView::update(float dt, const ReaderRenderContext& ctx) {
   }
 
   animZoom_ = smoothStepDecay(animZoom_, ctx.zoomLevel, 18.0f, dt);
+  if (std::fabs(animZoom_ - ctx.zoomLevel) < 0.002f) animZoom_ = ctx.zoomLevel;
   animPanX_ = smoothStepDecay(animPanX_, ctx.panX, 18.0f, dt);
+  if (std::fabs(animPanX_ - ctx.panX) < 0.1f) animPanX_ = ctx.panX;
   animPanY_ = smoothStepDecay(animPanY_, ctx.panY, 18.0f, dt);
+  if (std::fabs(animPanY_ - ctx.panY) < 0.1f) animPanY_ = ctx.panY;
+
+  if (ctx.settings.imageBgEdgeMatch && hasEdgeTarget_) {
+    animEdgeR_ = smoothStepDecay(animEdgeR_, targetEdgeR_, 12.0f, dt);
+    animEdgeG_ = smoothStepDecay(animEdgeG_, targetEdgeG_, 12.0f, dt);
+    animEdgeB_ = smoothStepDecay(animEdgeB_, targetEdgeB_, 12.0f, dt);
+    if (std::fabs(animEdgeR_ - targetEdgeR_) < 0.5f) animEdgeR_ = targetEdgeR_;
+    if (std::fabs(animEdgeG_ - targetEdgeG_) < 0.5f) animEdgeG_ = targetEdgeG_;
+    if (std::fabs(animEdgeB_ - targetEdgeB_) < 0.5f) animEdgeB_ = targetEdgeB_;
+  }
 
   if (ctx.turnAnimKey != activeTurnKey_ && ctx.turnAnimKey > 0) {
     activeTurnKey_ = ctx.turnAnimKey;
@@ -268,6 +282,66 @@ void ReaderView::update(float dt, const ReaderRenderContext& ctx) {
       turnRunning_ = false;
     }
   }
+
+  float hudTarget = ctx.showHud ? 1.0f : 0.0f;
+  bool animEdge = ctx.settings.imageBgEdgeMatch && hasEdgeTarget_ &&
+                  (std::fabs(animEdgeR_ - targetEdgeR_) > 0.5f ||
+                   std::fabs(animEdgeG_ - targetEdgeG_) > 0.5f ||
+                   std::fabs(animEdgeB_ - targetEdgeB_) > 0.5f);
+  isActiveAnim_ = turnRunning_ || animEdge ||
+                  (std::fabs(animRotationDeg_ - static_cast<float>(ctx.settings.rotation)) > 0.05f) ||
+                  (std::fabs(hudSlide_ - hudTarget) > 0.002f) ||
+                  (std::fabs(animZoom_ - ctx.zoomLevel) > 0.002f) ||
+                  (std::fabs(animPanX_ - ctx.panX) > 0.1f) ||
+                  (std::fabs(animPanY_ - ctx.panY) > 0.1f);
+}
+
+ColorRGBA ReaderView::computeTargetImageBg(const Gfx& gfx,
+                                           const BookItem& book,
+                                           int pageIdx,
+                                           const AppSettings& settings,
+                                           const ThemePalette& theme,
+                                           bool forOuter,
+                                           bool& outEdgeFound) const {
+  outEdgeFound = false;
+  if (!settings.imageBgEdgeMatch) {
+    return forOuter ? theme.bg : theme.pageBg;
+  }
+
+  int totalP = static_cast<int>(book.pages.size());
+  if (totalP <= 0) {
+    return forOuter ? theme.bg : theme.pageBg;
+  }
+
+  int safeIdx = std::clamp(pageIdx, 0, totalP - 1);
+  const BookPage& p1 = book.pages[safeIdx];
+  bool twoUp = settings.twoPageSpread && safeIdx > 0 && (safeIdx + 1 < totalP);
+
+  ColorRGBA c1{}, c2{};
+  bool ok1 = p1.isImagePage && !p1.imageKey.empty() && gfx.getImageEdgeColor(p1.imageKey, c1);
+  bool ok2 = twoUp && book.pages[safeIdx + 1].isImagePage &&
+             !book.pages[safeIdx + 1].imageKey.empty() &&
+             gfx.getImageEdgeColor(book.pages[safeIdx + 1].imageKey, c2);
+
+  if (ok1 && ok2) {
+    outEdgeFound = true;
+    return {
+      static_cast<uint8_t>((static_cast<int>(c1.r) + c2.r) / 2),
+      static_cast<uint8_t>((static_cast<int>(c1.g) + c2.g) / 2),
+      static_cast<uint8_t>((static_cast<int>(c1.b) + c2.b) / 2),
+      255
+    };
+  }
+  if (ok1) {
+    outEdgeFound = true;
+    return c1;
+  }
+  if (ok2) {
+    outEdgeFound = true;
+    return c2;
+  }
+
+  return forOuter ? theme.bg : theme.pageBg;
 }
 
 void ReaderView::renderSinglePage(NVGcontext* vg,
@@ -282,6 +356,8 @@ void ReaderView::renderSinglePage(NVGcontext* vg,
                                   float h,
                                   const AppSettings& settings,
                                   const ThemePalette& theme,
+                                  const ColorRGBA& imageBg,
+                                  HAlign hAlign,
                                   bool compactVertical,
                                   bool isPortrait,
                                   bool showHud) {
@@ -292,20 +368,37 @@ void ReaderView::renderSinglePage(NVGcontext* vg,
     bool isPdf = (book.format == BookFormat::PDF);
     nvgBeginPath(vg);
     nvgRect(vg, x, y, w, h);
-    nvgFillColor(vg, isPdf ? nvgRGBA(0xf8, 0xfa, 0xfc, 255) : nvgRGBA(0x09, 0x0b, 0x10, 255));
+    nvgFillColor(vg, Gfx::toNvg(imageBg));
     nvgFill(vg);
+    if (!settings.imageBgEdgeMatch && settings.readerTheme == ReaderTheme::Sepia) {
+      int paperTex = ensureSepiaPaperTexture(vg);
+      if (paperTex > 0) {
+        NVGpaint paperPat = nvgImagePattern(vg, 0, 0, 256.0f, 256.0f, 0.0f, paperTex, 1.0f);
+        nvgBeginPath(vg);
+        nvgRect(vg, x, y, w, h);
+        nvgFillPaint(vg, paperPat);
+        nvgFill(vg);
+      }
+    }
+
+    float lum = 0.299f * imageBg.r + 0.587f * imageBg.g + 0.114f * imageBg.b;
+    bool darkBg = (lum < 128.0f);
 
     int imgHandle = gfx.getImageHandle(page.imageKey);
     if (imgHandle > 0) {
       int iw = 1, ih = 1;
       gfx.getImageSize(page.imageKey, iw, ih);
-      float pad = 4.0f;
-      float availW = std::max(1.0f, w - pad * 2.0f);
-      float availH = std::max(1.0f, h - pad * 2.0f);
+      float padL = (hAlign == HAlign::FlushLeft) ? 0.0f : 4.0f;
+      float padR = (hAlign == HAlign::FlushRight) ? 0.0f : 4.0f;
+      float padY = 4.0f;
+      float availW = std::max(1.0f, w - padL - padR);
+      float availH = std::max(1.0f, h - padY * 2.0f);
       float sc = std::min(availW / std::max(1, iw), availH / std::max(1, ih));
       float dw = iw * sc;
       float dh = ih * sc;
       float dx = x + (w - dw) * 0.5f;
+      if (hAlign == HAlign::FlushRight) dx = x + w - dw;
+      else if (hAlign == HAlign::FlushLeft) dx = x;
       float dy = y + (h - dh) * 0.5f;
       NVGpaint p = nvgImagePattern(vg, dx, dy, dw, dh, 0.0f, imgHandle, 1.0f);
       nvgBeginPath(vg);
@@ -313,13 +406,15 @@ void ReaderView::renderSinglePage(NVGcontext* vg,
       nvgFillPaint(vg, p);
       nvgFill(vg);
     } else {
-      store.requestImageDecode(page.imageKey, isPdf ? 1160 : 1200);
+      store.requestImageDecode(page.imageKey,
+                               isPdf ? BookStore::READER_PDF_TARGET_W
+                                     : BookStore::READER_CBZ_TARGET_W);
       char loadMsg[64];
       std::snprintf(loadMsg, sizeof(loadMsg), "Đang mở trang %d...", pageNumDisplay);
       nvgFontFace(vg, "mono-semi");
       nvgFontSize(vg, 11.0f);
       nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-      nvgFillColor(vg, isPdf ? nvgRGBA(0x64, 0x74, 0x8b, 255) : nvgRGBA(0x94, 0xa3, 0xb8, 255));
+      nvgFillColor(vg, darkBg ? nvgRGBA(0x94, 0xa3, 0xb8, 255) : nvgRGBA(0x64, 0x74, 0x8b, 255));
       nvgText(vg, x + w * 0.5f, y + h * 0.5f, loadMsg, nullptr);
     }
 
@@ -328,7 +423,7 @@ void ReaderView::renderSinglePage(NVGcontext* vg,
     nvgFontFace(vg, "mono");
     nvgFontSize(vg, 9.5f);
     nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_BOTTOM);
-    nvgFillColor(vg, isPdf ? nvgRGBA(15, 23, 42, 140) : nvgRGBA(255, 255, 255, 140));
+    nvgFillColor(vg, darkBg ? nvgRGBA(255, 255, 255, 140) : nvgRGBA(15, 23, 42, 140));
     nvgText(vg, x + w - 10.0f, y + h - 8.0f, numStr, nullptr);
 
     nvgRestore(vg);
@@ -499,9 +594,10 @@ void ReaderView::renderSpreadToFbo(Gfx& gfx,
                                    float h,
                                    const AppSettings& settings,
                                    const ThemePalette& theme,
+                                   const ColorRGBA& imageBg,
                                    bool isPortrait,
                                    bool showHud,
-                                   bool isComic) {
+                                   bool isImageBook) {
   float dpr = gfx.dpr();
   int targetW = std::max(1, static_cast<int>(std::round(w * dpr)));
   int targetH = std::max(1, static_cast<int>(std::round(h * dpr)));
@@ -519,11 +615,12 @@ void ReaderView::renderSpreadToFbo(Gfx& gfx,
   glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
   nvgBeginFrame(vg, w, h, dpr);
 
+  ColorRGBA resolvedBg = isImageBook ? imageBg : theme.pageBg;
   nvgBeginPath(vg);
   nvgRect(vg, 0, 0, w, h);
-  nvgFillColor(vg, isComic ? nvgRGBA(0x09, 0x0b, 0x10, 255) : Gfx::toNvg(theme.pageBg));
+  nvgFillColor(vg, Gfx::toNvg(resolvedBg));
   nvgFill(vg);
-  if (!isComic && settings.readerTheme == ReaderTheme::Sepia) {
+  if ((!isImageBook || !settings.imageBgEdgeMatch) && settings.readerTheme == ReaderTheme::Sepia) {
     int paperTex = ensureSepiaPaperTexture(vg);
     if (paperTex > 0) {
       NVGpaint paperPat = nvgImagePattern(vg, 0, 0, 256.0f, 256.0f, 0.0f, paperTex, 0.85f);
@@ -548,7 +645,7 @@ void ReaderView::renderSpreadToFbo(Gfx& gfx,
     if (isPortrait) {
       float halfH = h * 0.5f;
       renderSinglePage(vg, gfx, store, book, p1, safeIdx + 1, 0, 0, w, halfH,
-                       settings, theme, true, isPortrait, showHud);
+                       settings, theme, imageBg, HAlign::Center, true, isPortrait, showHud);
       nvgBeginPath(vg);
       nvgMoveTo(vg, 0, halfH);
       nvgLineTo(vg, w, halfH);
@@ -556,25 +653,30 @@ void ReaderView::renderSpreadToFbo(Gfx& gfx,
       nvgStrokeWidth(vg, 1.0f);
       nvgStroke(vg);
       renderSinglePage(vg, gfx, store, book, p2, safeIdx + 2, 0, halfH, w, halfH,
-                       settings, theme, true, isPortrait, showHud);
+                       settings, theme, imageBg, HAlign::Center, true, isPortrait, showHud);
     } else {
       float halfW = w * 0.5f;
       renderSinglePage(vg, gfx, store, book, p1, safeIdx + 1, 0, 0, halfW, h,
-                       settings, theme, false, isPortrait, showHud);
+                       settings, theme, imageBg, HAlign::FlushRight, false, isPortrait, showHud);
       renderSinglePage(vg, gfx, store, book, p2, safeIdx + 2, halfW, 0, halfW, h,
-                       settings, theme, false, isPortrait, showHud);
+                       settings, theme, imageBg, HAlign::FlushLeft, false, isPortrait, showHud);
 
-      NVGpaint gutterGrad = nvgLinearGradient(vg, halfW, 0, halfW + 20.0f, 0,
-                                              Gfx::toNvg(theme.gutter), nvgRGBA(0, 0, 0, 0));
+      float lum = 0.299f * resolvedBg.r + 0.587f * resolvedBg.g + 0.114f * resolvedBg.b;
+      bool darkImg = (lum < 128.0f);
+      NVGcolor spineCol = isImageBook ? (darkImg ? nvgRGBA(0, 0, 0, 72) : Gfx::toNvg(theme.gutter))
+                                      : Gfx::toNvg(theme.gutter);
+
+      NVGpaint gutterGrad = nvgLinearGradient(vg, halfW, 0, halfW + 16.0f, 0,
+                                              spineCol, nvgRGBA(0, 0, 0, 0));
       nvgBeginPath(vg);
-      nvgRect(vg, halfW, 0, 20.0f, h);
+      nvgRect(vg, halfW, 0, 16.0f, h);
       nvgFillPaint(vg, gutterGrad);
       nvgFill(vg);
 
       nvgBeginPath(vg);
       nvgMoveTo(vg, halfW, 0);
       nvgLineTo(vg, halfW, h);
-      nvgStrokeColor(vg, Gfx::toNvg(theme.gutter));
+      nvgStrokeColor(vg, spineCol);
       nvgStrokeWidth(vg, 1.0f);
       nvgStroke(vg);
     }
@@ -582,7 +684,7 @@ void ReaderView::renderSpreadToFbo(Gfx& gfx,
     float singleW = std::min(780.0f, w);
     float singleX = (w - singleW) * 0.5f;
     renderSinglePage(vg, gfx, store, book, p1, safeIdx + 1, singleX, 0, singleW, h,
-                     settings, theme, false, isPortrait, showHud);
+                     settings, theme, imageBg, HAlign::Center, false, isPortrait, showHud);
   }
 
   nvgEndFrame(vg);
@@ -595,13 +697,12 @@ void ReaderView::drawPageCurl(NVGcontext* vg,
                               float rawT,
                               bool turnNext,
                               bool twoPageSpread,
-                              const ThemePalette& theme,
-                              bool isComic,
+                              const ColorRGBA& sheetColor,
+                              bool darkMode,
                               int oldImg,
                               int newImg) {
   float p = Gfx::easeInOutSine(rawT);
-  bool darkMode = isComic || theme.isDark;
-  NVGcolor sheetColor = isComic ? nvgRGBA(0x13, 0x18, 0x22, 255) : Gfx::toNvg(theme.pageBg);
+  NVGcolor sheetCol = Gfx::toNvg(sheetColor);
 
   // 1. Base Layer: OLD page snapshot
   {
@@ -730,7 +831,7 @@ void ReaderView::drawPageCurl(NVGcontext* vg,
       nvgSave(vg);
       nvgGlobalAlpha(vg, singleFade);
       traceSheet();
-      nvgFillColor(vg, sheetColor);
+      nvgFillColor(vg, sheetCol);
       nvgFill(vg);
 
       // Strip-map turning page texture onto curved sheet
@@ -852,21 +953,50 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
 
   int totalP = static_cast<int>(ctx.book.pages.size());
   int curIdx = totalP > 0 ? std::clamp(ctx.book.currentPage, 0, totalP - 1) : 0;
-  bool isComic = (ctx.book.format == BookFormat::CBZ);
+  bool hasImagePage = (curIdx < totalP && ctx.book.pages[curIdx].isImagePage);
+  bool isImageBook = (ctx.book.format == BookFormat::CBZ || ctx.book.format == BookFormat::PDF || hasImagePage);
   bool twoUpShowing = ctx.settings.twoPageSpread && (curIdx > 0) && (curIdx + 1 < totalP);
   bool isBookmarked =
       std::find(ctx.book.bookmarks.begin(), ctx.book.bookmarks.end(), curIdx) != ctx.book.bookmarks.end() ||
       (twoUpShowing && std::find(ctx.book.bookmarks.begin(), ctx.book.bookmarks.end(), curIdx + 1) != ctx.book.bookmarks.end());
 
-  // Request prefetch of current & adjacent pages if CBZ/PDF
-  for (int off : {0, 1, 2, -1}) {
+  // Request prefetch of current & 2-pages-ahead in reverse priority (requestImageDecode pushes to front)
+  for (int off : {-1, 3, 2, 1, 0}) {
     int pIdx = curIdx + off;
     if (pIdx >= 0 && pIdx < totalP && ctx.book.pages[pIdx].isImagePage) {
       if (gfx.getImageHandle(ctx.book.pages[pIdx].imageKey) == 0) {
         store.requestImageDecode(ctx.book.pages[pIdx].imageKey,
-                                 ctx.book.format == BookFormat::PDF ? 1160 : 1200);
+                                 ctx.book.format == BookFormat::PDF ? BookStore::READER_PDF_TARGET_W
+                                                                    : BookStore::READER_CBZ_TARGET_W);
       }
     }
+  }
+
+  // Resolve margin / outer viewport background color (theme or smooth sampled outer page edge)
+  bool edgeFound = false;
+  ColorRGBA rawEdgeBg = computeTargetImageBg(gfx, ctx.book, curIdx, ctx.settings, theme, false, edgeFound);
+  ColorRGBA resolvedPageBg = theme.pageBg;
+  ColorRGBA resolvedOuterBg = theme.bg;
+  if (isImageBook && ctx.settings.imageBgEdgeMatch && edgeFound) {
+    targetEdgeR_ = rawEdgeBg.r;
+    targetEdgeG_ = rawEdgeBg.g;
+    targetEdgeB_ = rawEdgeBg.b;
+    hasEdgeTarget_ = true;
+    if (!hasAnimEdge_) {
+      animEdgeR_ = targetEdgeR_;
+      animEdgeG_ = targetEdgeG_;
+      animEdgeB_ = targetEdgeB_;
+      hasAnimEdge_ = true;
+    }
+    resolvedPageBg = {
+      static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(animEdgeR_)), 0, 255)),
+      static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(animEdgeG_)), 0, 255)),
+      static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(animEdgeB_)), 0, 255)),
+      255
+    };
+    resolvedOuterBg = resolvedPageBg;
+  } else {
+    hasEdgeTarget_ = false;
   }
 
   // Check if current spread snapshot needs updating
@@ -876,25 +1006,30 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
                      gfx.getImageHandle(ctx.book.pages[curIdx + 1].imageKey) > 0);
 
   char sigBuf[256];
-  std::snprintf(sigBuf, sizeof(sigBuf), "%s|%d|%d|%d|%d|%.1f|%d|%d|%d|%d|%.1f",
+  std::snprintf(sigBuf, sizeof(sigBuf), "%s|%d|%d|%d|%d|%.1f|%d|%d|%d|%d|%.1f|%d|%u,%u,%u",
                 ctx.book.id.c_str(), curIdx, static_cast<int>(ctx.settings.readerTheme),
                 ctx.settings.fontSize, ctx.settings.twoPageSpread ? 1 : 0,
                 static_cast<float>(ctx.settings.lineHeight), ctx.settings.fontSerif ? 1 : 0,
                 ctx.settings.rotation, ctx.showHud ? 1 : 0,
-                (hasCurImg ? 1 : 0) + (hasNextImg ? 2 : 0), spreadH);
+                (hasCurImg ? 1 : 0) + (hasNextImg ? 2 : 0), spreadH,
+                ctx.settings.imageBgEdgeMatch ? 1 : 0,
+                resolvedPageBg.r, resolvedPageBg.g, resolvedPageBg.b);
 
   // If turn animation just started on this frame, capture oldFbo_ and newFbo_
   if (turnRunning_ && turnNeedsCapture_) {
     turnNeedsCapture_ = false;
+    bool oldEdge = false;
+    ColorRGBA oldPageBg = computeTargetImageBg(gfx, ctx.book, capturedFromPage_, ctx.settings, theme, false, oldEdge);
+    ColorRGBA oldSpreadBg = (isImageBook && ctx.settings.imageBgEdgeMatch && oldEdge) ? oldPageBg : theme.pageBg;
     renderSpreadToFbo(gfx, store, oldFbo_, oldFboW_, oldFboH_, ctx.book, capturedFromPage_,
-                      spreadW, spreadH, ctx.settings, theme, isPortrait, ctx.showHud, isComic);
+                      spreadW, spreadH, ctx.settings, theme, oldSpreadBg, isPortrait, ctx.showHud, isImageBook);
     renderSpreadToFbo(gfx, store, newFbo_, newFboW_, newFboH_, ctx.book, capturedToPage_,
-                      spreadW, spreadH, ctx.settings, theme, isPortrait, ctx.showHud, isComic);
+                      spreadW, spreadH, ctx.settings, theme, resolvedPageBg, isPortrait, ctx.showHud, isImageBook);
   }
   if (curCacheSig_ != sigBuf) {
     curCacheSig_ = sigBuf;
     renderSpreadToFbo(gfx, store, curFbo_, curFboW_, curFboH_, ctx.book, curIdx,
-                      spreadW, spreadH, ctx.settings, theme, isPortrait, ctx.showHud, isComic);
+                      spreadW, spreadH, ctx.settings, theme, resolvedPageBg, isPortrait, ctx.showHud, isImageBook);
   }
 
   // Begin main screen NanoVG frame
@@ -902,7 +1037,7 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
   nvgBeginFrame(vg, LOGICAL_W, LOGICAL_H, gfx.dpr());
 
   // Outer container background
-  NVGcolor outerBg = isComic ? nvgRGBA(0x09, 0x0b, 0x10, 255) : Gfx::toNvg(theme.bg);
+  NVGcolor outerBg = Gfx::toNvg(resolvedOuterBg);
   nvgBeginPath(vg);
   nvgRect(vg, 0, 0, LOGICAL_W, LOGICAL_H);
   nvgFillColor(vg, outerBg);
@@ -928,7 +1063,7 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
   nvgRect(vg, 0, hudTop, spreadW, spreadH);
   nvgFillColor(vg, outerBg);
   nvgFill(vg);
-  if (!isComic && ctx.settings.readerTheme == ReaderTheme::Sepia) {
+  if ((!isImageBook || !ctx.settings.imageBgEdgeMatch) && ctx.settings.readerTheme == ReaderTheme::Sepia) {
     int paperTex = ensureSepiaPaperTexture(vg);
     if (paperTex > 0) {
       NVGpaint paperPat = nvgImagePattern(vg, 0, 0, 256.0f, 256.0f, 0.0f, paperTex, 0.9f);
@@ -949,8 +1084,10 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
   if (turnRunning_ && oldFbo_ && newFbo_) {
     if (ctx.settings.pageTurnMode == PageTurnMode::Curl) {
       bool twoP = ctx.settings.twoPageSpread && !isPortrait && (capturedFromPage_ > 0 && capturedToPage_ > 0);
+      float lumCurl = 0.299f * resolvedPageBg.r + 0.587f * resolvedPageBg.g + 0.114f * resolvedPageBg.b;
+      bool darkCurl = isImageBook ? (lumCurl < 128.0f) : theme.isDark;
       drawPageCurl(vg, spreadW, spreadH, turnElapsed_, ctx.turnNext, twoP,
-                   theme, isComic, oldFbo_->image, newFbo_->image);
+                   resolvedPageBg, darkCurl, oldFbo_->image, newFbo_->image);
     } else if (ctx.settings.pageTurnMode == PageTurnMode::Fade) {
       float p = Gfx::easeOut(turnElapsed_);
       NVGpaint pOld = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, oldFbo_->image, 1.0f);
@@ -964,23 +1101,35 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
       nvgFillPaint(vg, pNew);
       nvgFill(vg);
     } else if (ctx.settings.pageTurnMode == PageTurnMode::Slide) {
-      float p = Gfx::cubicBezier(turnElapsed_, 0.16f, 1.0f, 0.30f, 1.0f);
-      float oldOffX = (ctx.turnNext ? -24.0f : 24.0f) * p;
-      float oldAl = 1.0f - p;
-      if (oldAl > 0.01f) {
-        NVGpaint pOld = nvgImagePattern(vg, oldOffX, 0, spreadW, spreadH, 0.0f, oldFbo_->image, oldAl);
-        nvgBeginPath(vg);
-        nvgRect(vg, oldOffX, 0, spreadW, spreadH);
-        nvgFillPaint(vg, pOld);
-        nvgFill(vg);
-      }
-      float offsetX = (ctx.turnNext ? 48.0f : -48.0f) * (1.0f - p);
-      float al = 0.35f + 0.65f * p;
-      NVGpaint pNew = nvgImagePattern(vg, offsetX, 0, spreadW, spreadH, 0.0f, newFbo_->image, al);
+      float p = Gfx::cubicBezier(turnElapsed_, 0.22f, 1.0f, 0.36f, 1.0f);
+      float oldOffX = (ctx.turnNext ? -spreadW : spreadW) * p;
+      float newOffX = (ctx.turnNext ? spreadW : -spreadW) * (1.0f - p);
+      NVGpaint pOld = nvgImagePattern(vg, oldOffX, 0, spreadW, spreadH, 0.0f, oldFbo_->image, 1.0f);
       nvgBeginPath(vg);
-      nvgRect(vg, offsetX, 0, spreadW, spreadH);
+      nvgRect(vg, oldOffX, 0, spreadW, spreadH);
+      nvgFillPaint(vg, pOld);
+      nvgFill(vg);
+
+      NVGpaint pNew = nvgImagePattern(vg, newOffX, 0, spreadW, spreadH, 0.0f, newFbo_->image, 1.0f);
+      nvgBeginPath(vg);
+      nvgRect(vg, newOffX, 0, spreadW, spreadH);
       nvgFillPaint(vg, pNew);
       nvgFill(vg);
+
+      // Soft seam shadow along entering page boundary
+      float seamAlpha = 0.20f * (1.0f - p);
+      if (seamAlpha > 0.005f) {
+        float seamX = ctx.turnNext ? newOffX : (newOffX + spreadW);
+        float shDir = ctx.turnNext ? -18.0f : 18.0f;
+        NVGpaint seamGrad = nvgLinearGradient(
+            vg, seamX, 0, seamX + shDir, 0,
+            nvgRGBA(0, 0, 0, static_cast<uint8_t>(std::round(seamAlpha * 255.0f))),
+            nvgRGBA(0, 0, 0, 0));
+        nvgBeginPath(vg);
+        nvgRect(vg, std::min(seamX, seamX + shDir), 0, std::fabs(shDir), spreadH);
+        nvgFillPaint(vg, seamGrad);
+        nvgFill(vg);
+      }
     }
   } else if (curFbo_) {
     NVGpaint pat = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, curFbo_->image, 1.0f);
@@ -1242,6 +1391,39 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
     nvgRestore(vg);
   }
 
+  // READER TELEMETRY OSD (top-left, smoothly glides up with top bar when HUD hides)
+  if (ctx.settings.showReaderStats) {
+    std::string statsText;
+    if (ctx.sysStats.hasCpu) {
+      statsText += "CPU " + std::to_string(ctx.sysStats.cpuPct) + "%";
+    }
+    if (ctx.sysStats.hasMem) {
+      if (!statsText.empty()) statsText += " · ";
+      statsText += "RAM " + std::to_string(ctx.sysStats.ramUsedMb) + "M";
+    }
+    if (ctx.sysStats.hasTemp) {
+      if (!statsText.empty()) statsText += " · ";
+      statsText += std::to_string(ctx.sysStats.tempC) + "°C";
+    }
+    if (!statsText.empty()) statsText += " · ";
+    statsText += std::to_string(ctx.sysStats.uiFps) + "fps/" +
+                 std::to_string(ctx.sysStats.screenHz) + "Hz";
+
+    nvgFontFace(vg, "mono");
+    nvgFontSize(vg, 9.5f);
+    float sb[4];
+    nvgTextBounds(vg, 0, 0, statsText.c_str(), nullptr, sb);
+    float sw = std::min(virtualW - 24.0f, (sb[2] - sb[0]) + 16.0f);
+    float sh = 20.0f;
+    float sx = 12.0f;
+    float sy = hudSlide_ * 40.0f + 8.0f;
+    Gfx::drawFlushRect(vg, sx, sy, sw, sh, 6.0f,
+                       gfx.ui(2, 6, 23, 136), gfx.ui(255, 255, 255, 24), 1.0f, true);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, gfx.ui(226, 232, 240, 215));
+    nvgText(vg, sx + 8.0f, sy + sh * 0.5f, statsText.c_str(), nullptr);
+  }
+
   // QUICK SETTINGS DRAWER ([Start])
   if (ctx.quickMenuOpen) {
     nvgBeginPath(vg);
@@ -1250,37 +1432,37 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
     nvgFill(vg);
 
     float mw = std::min(440.0f, virtualW - 24.0f);
-    float mh = 258.0f;
+    float mh = 308.0f;
     float mx = (virtualW - mw) * 0.5f;
     float my = (virtualH - mh) * 0.5f;
     Gfx::drawFlushRect(vg, mx, my, mw, mh, 12.0f,
                        gfx.ui(16, 20, 29, 245), gfx.ui(255, 255, 255, 38), 1.0f, true);
 
     // Header
-    drawIcon(vg, IconId::SlidersHorizontal, mx + 14.0f, my + 14.0f, 16.0f, gfx.ui(252, 211, 77, 255));
+    drawIcon(vg, IconId::SlidersHorizontal, mx + 14.0f, my + 12.0f, 16.0f, gfx.ui(252, 211, 77, 255));
     nvgFontFace(vg, "sans-semi");
     nvgFontSize(vg, 12.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(255, 255, 255, 255));
-    nvgText(vg, mx + 38.0f, my + 22.0f, "Tùy chỉnh Nhanh", nullptr);
+    nvgText(vg, mx + 38.0f, my + 20.0f, "Tùy chỉnh Nhanh", nullptr);
 
     nvgFontFace(vg, "mono");
     nvgFontSize(vg, 9.5f);
     nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(148, 163, 184, 255));
-    nvgText(vg, mx + mw - 14.0f, my + 22.0f, "[▲▼] Chọn · [◀▶] Đổi · [B] Đóng", nullptr);
+    nvgText(vg, mx + mw - 14.0f, my + 20.0f, "[▲▼] Chọn · [◀▶] Đổi · [B] Đóng", nullptr);
 
     nvgBeginPath(vg);
-    nvgMoveTo(vg, mx + 14.0f, my + 40.0f);
-    nvgLineTo(vg, mx + mw - 14.0f, my + 40.0f);
+    nvgMoveTo(vg, mx + 14.0f, my + 38.0f);
+    nvgLineTo(vg, mx + mw - 14.0f, my + 38.0f);
     nvgStrokeColor(vg, gfx.ui(255, 255, 255, 26));
     nvgStrokeWidth(vg, 1.0f);
     nvgStroke(vg);
 
-    float ry = my + 50.0f;
+    float ry = my + 48.0f;
     float rw = mw - 28.0f;
-    float rh = 28.0f;
-    float rgap = 6.0f;
+    float rh = 26.0f;
+    float rgap = 5.0f;
 
     auto drawRowBg = [&](int rIdx) {
       bool sel = (ctx.quickMenuIndex == rIdx);
@@ -1292,32 +1474,32 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
 
     // Row 0: Màu nền
     drawRowBg(0);
-    drawIcon(vg, IconId::Palette, mx + 24.0f, ry + 7.0f, 14.0f, gfx.ui(253, 164, 175, 255));
+    drawIcon(vg, IconId::Palette, mx + 24.0f, ry + 6.0f, 14.0f, gfx.ui(253, 164, 175, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 11.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(226, 232, 240, 255));
-    nvgText(vg, mx + 44.0f, ry + 14.0f, "Màu nền", nullptr);
+    nvgText(vg, mx + 44.0f, ry + 13.0f, "Màu nền", nullptr);
 
     nvgFontFace(vg, "sans");
     nvgFontSize(vg, 10.0f);
     nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(125, 211, 252, 255));
-    nvgText(vg, mx + 14.0f + rw - 10.0f, ry + 14.0f, theme.name, nullptr);
+    nvgText(vg, mx + 14.0f + rw - 10.0f, ry + 13.0f, theme.name, nullptr);
     float swatchX = mx + 14.0f + rw - 74.0f - 5 * 22.0f;
     for (int i = 0; i < 5; ++i) {
       const ThemePalette& tp = getThemePalette(static_cast<ReaderTheme>(i));
       bool active = (static_cast<int>(ctx.settings.readerTheme) == i);
       float sx = swatchX + i * 22.0f + 8.0f;
-      float sy = ry + 14.0f;
+      float sy = ry + 13.0f;
       if (active) {
         nvgBeginPath(vg);
-        nvgCircle(vg, sx, sy, 10.5f);
+        nvgCircle(vg, sx, sy, 10.0f);
         nvgFillColor(vg, gfx.ui(56, 189, 248, 102));
         nvgFill(vg);
       }
       nvgBeginPath(vg);
-      nvgCircle(vg, sx, sy, active ? 8.5f : 7.5f);
+      nvgCircle(vg, sx, sy, active ? 8.0f : 7.0f);
       nvgFillColor(vg, Gfx::toNvg(tp.pageBg));
       nvgFill(vg);
       nvgStrokeColor(vg, active ? gfx.ui(56, 189, 248, 255) : gfx.ui(255, 255, 255, 64));
@@ -1328,12 +1510,12 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
 
     // Row 1: Lật trang
     drawRowBg(1);
-    drawIcon(vg, IconId::BookCopy, mx + 24.0f, ry + 7.0f, 14.0f, gfx.ui(110, 231, 183, 255));
+    drawIcon(vg, IconId::BookCopy, mx + 24.0f, ry + 6.0f, 14.0f, gfx.ui(110, 231, 183, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 11.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(226, 232, 240, 255));
-    nvgText(vg, mx + 44.0f, ry + 14.0f, "Lật trang", nullptr);
+    nvgText(vg, mx + 44.0f, ry + 13.0f, "Lật trang", nullptr);
     {
       float px = mx + 14.0f + rw - 10.0f;
       nvgFontSize(vg, 10.0f);
@@ -1346,12 +1528,12 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
         nvgTextBounds(vg, 0, 0, lbl, nullptr, lb);
         float bw = (lb[2] - lb[0]) + 12.0f;
         px -= bw;
-        Gfx::drawFlushRect(vg, px, ry + 5.0f, bw, 18.0f, 4.0f,
+        Gfx::drawFlushRect(vg, px, ry + 4.0f, bw, 18.0f, 4.0f,
                            act ? gfx.ui(14, 165, 233, 255) : gfx.ui(255, 255, 255, 20),
                            nvgRGBA(0, 0, 0, 0), 0.0f);
         nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
         nvgFillColor(vg, act ? gfx.ui(2, 6, 23, 255) : gfx.ui(203, 213, 225, 255));
-        nvgText(vg, px + bw * 0.5f, ry + 14.0f, lbl, nullptr);
+        nvgText(vg, px + bw * 0.5f, ry + 13.0f, lbl, nullptr);
         px -= 4.0f;
       }
     }
@@ -1359,42 +1541,42 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
 
     // Row 2: Cỡ chữ
     drawRowBg(2);
-    drawIcon(vg, IconId::Type, mx + 24.0f, ry + 7.0f, 14.0f, gfx.ui(165, 180, 252, 255));
+    drawIcon(vg, IconId::Type, mx + 24.0f, ry + 6.0f, 14.0f, gfx.ui(165, 180, 252, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 11.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(226, 232, 240, 255));
-    nvgText(vg, mx + 44.0f, ry + 14.0f, "Cỡ chữ", nullptr);
+    nvgText(vg, mx + 44.0f, ry + 13.0f, "Cỡ chữ", nullptr);
     {
       float rRight = mx + 14.0f + rw - 10.0f;
-      Gfx::drawFlushRect(vg, rRight - 28.0f, ry + 5.0f, 28.0f, 18.0f, 4.0f,
+      Gfx::drawFlushRect(vg, rRight - 28.0f, ry + 4.0f, 28.0f, 18.0f, 4.0f,
                          gfx.ui(255, 255, 255, 26), nvgRGBA(0, 0, 0, 0), 0.0f);
       nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
       nvgFillColor(vg, gfx.ui(226, 232, 240, 255));
-      nvgText(vg, rRight - 14.0f, ry + 14.0f, "A+", nullptr);
+      nvgText(vg, rRight - 14.0f, ry + 13.0f, "A+", nullptr);
 
       char fsStr[16];
       std::snprintf(fsStr, sizeof(fsStr), "%d", ctx.settings.fontSize);
       nvgFontFace(vg, "mono");
       nvgFillColor(vg, gfx.ui(125, 211, 252, 255));
-      nvgText(vg, rRight - 50.0f, ry + 14.0f, fsStr, nullptr);
+      nvgText(vg, rRight - 50.0f, ry + 13.0f, fsStr, nullptr);
 
-      Gfx::drawFlushRect(vg, rRight - 98.0f, ry + 5.0f, 28.0f, 18.0f, 4.0f,
+      Gfx::drawFlushRect(vg, rRight - 98.0f, ry + 4.0f, 28.0f, 18.0f, 4.0f,
                          gfx.ui(255, 255, 255, 26), nvgRGBA(0, 0, 0, 0), 0.0f);
       nvgFontFace(vg, "sans-medium");
       nvgFillColor(vg, gfx.ui(226, 232, 240, 255));
-      nvgText(vg, rRight - 84.0f, ry + 14.0f, "A-", nullptr);
+      nvgText(vg, rRight - 84.0f, ry + 13.0f, "A-", nullptr);
     }
     ry += rh + rgap;
 
     // Row 3: Độ sáng
     drawRowBg(3);
-    drawIcon(vg, IconId::Sun, mx + 24.0f, ry + 7.0f, 14.0f, gfx.ui(125, 211, 252, 255));
+    drawIcon(vg, IconId::Sun, mx + 24.0f, ry + 6.0f, 14.0f, gfx.ui(125, 211, 252, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 11.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(226, 232, 240, 255));
-    nvgText(vg, mx + 44.0f, ry + 14.0f, "Độ sáng", nullptr);
+    nvgText(vg, mx + 44.0f, ry + 13.0f, "Độ sáng", nullptr);
     {
       int br = std::clamp(ctx.settings.brightness, 20, 100);
       float tBr = static_cast<float>(br - 20) / 80.0f;
@@ -1404,31 +1586,31 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
       nvgFontFace(vg, "mono");
       nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
       nvgFillColor(vg, gfx.ui(125, 211, 252, 255));
-      nvgText(vg, rRight, ry + 14.0f, brStr, nullptr);
+      nvgText(vg, rRight, ry + 13.0f, brStr, nullptr);
 
       float barX = rRight - 40.0f - 96.0f;
       nvgBeginPath(vg);
-      nvgRoundedRect(vg, barX, ry + 11.5f, 96.0f, 5.0f, 2.5f);
+      nvgRoundedRect(vg, barX, ry + 10.5f, 96.0f, 5.0f, 2.5f);
       nvgFillColor(vg, gfx.ui(255, 255, 255, 38));
       nvgFill(vg);
       nvgBeginPath(vg);
-      nvgRoundedRect(vg, barX, ry + 11.5f, 96.0f * tBr, 5.0f, 2.5f);
+      nvgRoundedRect(vg, barX, ry + 10.5f, 96.0f * tBr, 5.0f, 2.5f);
       nvgFillColor(vg, gfx.ui(56, 189, 248, 255));
       nvgFill(vg);
       nvgBeginPath(vg);
-      nvgCircle(vg, barX + 96.0f * tBr, ry + 14.0f, 5.5f);
+      nvgCircle(vg, barX + 96.0f * tBr, ry + 13.0f, 5.0f);
       nvgFill(vg);
     }
     ry += rh + rgap;
 
     // Row 4: Ánh sáng ấm
     drawRowBg(4);
-    drawIcon(vg, IconId::Sunset, mx + 24.0f, ry + 7.0f, 14.0f, gfx.ui(252, 211, 77, 255));
+    drawIcon(vg, IconId::Sunset, mx + 24.0f, ry + 6.0f, 14.0f, gfx.ui(252, 211, 77, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 11.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(226, 232, 240, 255));
-    nvgText(vg, mx + 44.0f, ry + 14.0f, "Ánh sáng ấm", nullptr);
+    nvgText(vg, mx + 44.0f, ry + 13.0f, "Ánh sáng ấm", nullptr);
     {
       int wm = std::clamp(ctx.settings.warmth, 0, 65);
       float tWm = static_cast<float>(wm) / 65.0f;
@@ -1438,31 +1620,31 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
       nvgFontFace(vg, "mono");
       nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
       nvgFillColor(vg, gfx.ui(252, 211, 77, 255));
-      nvgText(vg, rRight, ry + 14.0f, wmStr, nullptr);
+      nvgText(vg, rRight, ry + 13.0f, wmStr, nullptr);
 
       float barX = rRight - 40.0f - 96.0f;
       nvgBeginPath(vg);
-      nvgRoundedRect(vg, barX, ry + 11.5f, 96.0f, 5.0f, 2.5f);
+      nvgRoundedRect(vg, barX, ry + 10.5f, 96.0f, 5.0f, 2.5f);
       nvgFillColor(vg, gfx.ui(255, 255, 255, 38));
       nvgFill(vg);
       nvgBeginPath(vg);
-      nvgRoundedRect(vg, barX, ry + 11.5f, 96.0f * tWm, 5.0f, 2.5f);
+      nvgRoundedRect(vg, barX, ry + 10.5f, 96.0f * tWm, 5.0f, 2.5f);
       nvgFillColor(vg, gfx.ui(251, 191, 36, 255));
       nvgFill(vg);
       nvgBeginPath(vg);
-      nvgCircle(vg, barX + 96.0f * tWm, ry + 14.0f, 5.5f);
+      nvgCircle(vg, barX + 96.0f * tWm, ry + 13.0f, 5.0f);
       nvgFill(vg);
     }
     ry += rh + rgap;
 
     // Row 5: Bố cục
     drawRowBg(5);
-    drawIcon(vg, IconId::Columns2, mx + 24.0f, ry + 7.0f, 14.0f, gfx.ui(110, 231, 183, 255));
+    drawIcon(vg, IconId::Columns2, mx + 24.0f, ry + 6.0f, 14.0f, gfx.ui(110, 231, 183, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 11.0f);
     nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
     nvgFillColor(vg, gfx.ui(226, 232, 240, 255));
-    nvgText(vg, mx + 44.0f, ry + 14.0f, "Bố cục", nullptr);
+    nvgText(vg, mx + 44.0f, ry + 13.0f, "Bố cục", nullptr);
     {
       float rRight = mx + 14.0f + rw - 10.0f;
       char rotLabel[24];
@@ -1473,25 +1655,76 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
       nvgTextBounds(vg, 0, 0, rotLabel, nullptr, rb);
       float bwRot = (rb[2] - rb[0]) + 32.0f;
       float rxRot = rRight - bwRot;
-      Gfx::drawFlushRect(vg, rxRot, ry + 4.5f, bwRot, 19.0f, 4.0f,
+      Gfx::drawFlushRect(vg, rxRot, ry + 4.0f, bwRot, 18.0f, 4.0f,
                          gfx.ui(245, 158, 11, 51), gfx.ui(251, 191, 36, 102), 1.0f, true);
-      drawIcon(vg, IconId::RotateCw, rxRot + 8.0f, ry + 8.0f, 12.0f, gfx.ui(253, 230, 138, 255));
+      drawIcon(vg, IconId::RotateCw, rxRot + 8.0f, ry + 7.0f, 12.0f, gfx.ui(253, 230, 138, 255));
       nvgFillColor(vg, gfx.ui(253, 230, 138, 255));
-      nvgText(vg, rxRot + 24.0f, ry + 14.0f, rotLabel, nullptr);
+      nvgText(vg, rxRot + 24.0f, ry + 13.0f, rotLabel, nullptr);
 
       const char* pgLbl = ctx.settings.twoPageSpread ? "2 Trang" : "1 Trang";
       nvgTextBounds(vg, 0, 0, pgLbl, nullptr, rb);
       float bwPg = (rb[2] - rb[0]) + 32.0f;
       float rxPg = rxRot - 6.0f - bwPg;
       bool tw = ctx.settings.twoPageSpread;
-      Gfx::drawFlushRect(vg, rxPg, ry + 4.5f, bwPg, 19.0f, 4.0f,
+      Gfx::drawFlushRect(vg, rxPg, ry + 4.0f, bwPg, 18.0f, 4.0f,
                          tw ? gfx.ui(16, 185, 129, 64) : gfx.ui(255, 255, 255, 20),
                          tw ? gfx.ui(52, 211, 153, 102) : nvgRGBA(0, 0, 0, 0),
                          tw ? 1.0f : 0.0f, true);
-      drawIcon(vg, IconId::BookOpen, rxPg + 8.0f, ry + 8.0f, 12.0f,
+      drawIcon(vg, IconId::BookOpen, rxPg + 8.0f, ry + 7.0f, 12.0f,
                tw ? gfx.ui(167, 243, 208, 255) : gfx.ui(203, 213, 225, 255));
       nvgFillColor(vg, tw ? gfx.ui(167, 243, 208, 255) : gfx.ui(203, 213, 225, 255));
-      nvgText(vg, rxPg + 24.0f, ry + 14.0f, pgLbl, nullptr);
+      nvgText(vg, rxPg + 24.0f, ry + 13.0f, pgLbl, nullptr);
+    }
+    ry += rh + rgap;
+
+    // Row 6: Nền PDF/CBZ (Theo màu nền / Theo mép trang)
+    drawRowBg(6);
+    drawIcon(vg, IconId::FileText, mx + 24.0f, ry + 6.0f, 14.0f, gfx.ui(196, 181, 253, 255));
+    nvgFontFace(vg, "sans-medium");
+    nvgFontSize(vg, 11.0f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, gfx.ui(226, 232, 240, 255));
+    nvgText(vg, mx + 44.0f, ry + 13.0f, "Nền PDF/CBZ", nullptr);
+    {
+      bool edgeOn = ctx.settings.imageBgEdgeMatch;
+      const char* modeLbl = edgeOn ? "Theo mép trang" : "Theo màu nền";
+      nvgFontFace(vg, "sans-medium");
+      nvgFontSize(vg, 10.0f);
+      float mb[4];
+      nvgTextBounds(vg, 0, 0, modeLbl, nullptr, mb);
+      float bw = (mb[2] - mb[0]) + 18.0f;
+      float bx = mx + 14.0f + rw - 10.0f - bw;
+      Gfx::drawFlushRect(vg, bx, ry + 4.0f, bw, 18.0f, 4.0f,
+                         edgeOn ? gfx.ui(14, 165, 233, 64) : gfx.ui(255, 255, 255, 20),
+                         edgeOn ? gfx.ui(56, 189, 248, 120) : gfx.ui(255, 255, 255, 36),
+                         1.0f, true);
+      nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, edgeOn ? gfx.ui(186, 230, 253, 255) : gfx.ui(203, 213, 225, 255));
+      nvgText(vg, bx + bw * 0.5f, ry + 13.0f, modeLbl, nullptr);
+    }
+    ry += rh + rgap;
+
+    // Row 7: Thông số máy (CPU / RAM / Temp / FPS)
+    drawRowBg(7);
+    drawIcon(vg, IconId::Activity, mx + 24.0f, ry + 6.0f, 14.0f, gfx.ui(125, 211, 252, 255));
+    nvgFontFace(vg, "sans-medium");
+    nvgFontSize(vg, 11.0f);
+    nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+    nvgFillColor(vg, gfx.ui(226, 232, 240, 255));
+    nvgText(vg, mx + 44.0f, ry + 13.0f, "Thông số máy", nullptr);
+    {
+      bool stOn = ctx.settings.showReaderStats;
+      float bw = 68.0f;
+      float bx = mx + 14.0f + rw - 10.0f - bw;
+      Gfx::drawFlushRect(vg, bx, ry + 4.0f, bw, 18.0f, 4.0f,
+                         stOn ? gfx.ui(16, 185, 129, 64) : gfx.ui(255, 255, 255, 20),
+                         stOn ? gfx.ui(52, 211, 153, 102) : nvgRGBA(0, 0, 0, 0),
+                         stOn ? 1.0f : 0.0f, true);
+      nvgFontFace(vg, "sans-medium");
+      nvgFontSize(vg, 10.0f);
+      nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, stOn ? gfx.ui(167, 243, 208, 255) : gfx.ui(203, 213, 225, 255));
+      nvgText(vg, bx + bw * 0.5f, ry + 13.0f, stOn ? "Hiển thị" : "Ẩn", nullptr);
     }
   }
 

@@ -20,6 +20,8 @@ struct DecodedImage {
   std::vector<uint8_t> rgba;
   ColorRGBA dominantColor{56, 189, 248, 84};
   bool hasDominantColor = false;
+  ColorRGBA edgeColor{0x12, 0x16, 0x20, 255};
+  bool hasEdgeColor = false;
   bool ok = false;
 };
 
@@ -36,6 +38,9 @@ struct PersistedStateBundle {
 
 class BookStore {
 public:
+  static constexpr int READER_PDF_TARGET_W = 1040;
+  static constexpr int READER_CBZ_TARGET_W = 1280;
+
   BookStore() = default;
   ~BookStore();
 
@@ -59,7 +64,7 @@ public:
 
   // Request async image/PDF page decode (results arrive via pollReadyImages)
   void requestPdfMetaScan(const std::vector<BookItem>& books);
-  void requestImageDecode(const std::string& key, int targetWidth = 1040);
+  void requestImageDecode(const std::string& key, int targetWidth = READER_PDF_TARGET_W);
   void closeBookResources(const std::string& bookId);
 
   // Returns decoded RGBA images ready for GPU upload; also optional PDF metadata updates
@@ -78,6 +83,7 @@ public:
                          std::vector<PdfMetaUpdate>& outPdfUpdates);
 
   static BatteryInfo readBatterySysfs();
+  static void readSystemStats(SystemStats& ioStats);
 
   // Book stats helpers matching web bookStats.ts
   static std::vector<BookChapterEntry> getBookChapters(const BookItem& book);

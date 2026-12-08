@@ -136,9 +136,20 @@ void LibraryView::update(float dt, const LibraryRenderContext& ctx) {
   if (count > 0) {
     while (anim_.animSelectedIdx >= count) anim_.animSelectedIdx -= count;
     while (anim_.animSelectedIdx < 0) anim_.animSelectedIdx += count;
+    float selDiff = static_cast<float>(safeIdx) - anim_.animSelectedIdx;
+    if (count > 2 && (ctx.viewMode == LibraryViewMode::Ring || ctx.viewMode == LibraryViewMode::Cascade)) {
+      if (selDiff > count * 0.5f) selDiff -= count;
+      else if (selDiff < -count * 0.5f) selDiff += count;
+    }
+    if (std::fabs(selDiff) < 0.002f) anim_.animSelectedIdx = static_cast<float>(safeIdx);
+  } else {
+    anim_.animSelectedIdx = 0.0f;
   }
 
   anim_.animSphereTilt = smoothExpDecay(anim_.animSphereTilt, ctx.sphereTilt, 14.0f, dt);
+  if (std::fabs(anim_.animSphereTilt - ctx.sphereTilt) < 0.002f) {
+    anim_.animSphereTilt = ctx.sphereTilt;
+  }
 
   // View enter transition trigger
   std::string vk = std::to_string(static_cast<int>(ctx.viewMode)) + "-" + ctx.activeFolder;
@@ -154,6 +165,49 @@ void LibraryView::update(float dt, const LibraryRenderContext& ctx) {
     anim_.sphereCurPoses.clear();
   } else {
     anim_.viewEnterElapsed = std::min(1.0f, anim_.viewEnterElapsed + dt / 0.48f);
+  }
+
+  // Bookshelf / Grid smooth scroll target tracking
+  bool scrollMoving = false;
+  if (count > 0 && (ctx.viewMode == LibraryViewMode::Bookshelf || ctx.viewMode == LibraryViewMode::Grid)) {
+    float footerH = ctx.settings.showHints ? 32.0f : 0.0f;
+    float mainBottom = LOGICAL_H - footerH - 29.0f;
+    float mainH = std::max(80.0f, mainBottom - 76.0f);
+    int totalRows = (count + 4) / 5;
+    int curRow = safeIdx / 5;
+    float targetScroll = 0.0f;
+    if (ctx.viewMode == LibraryViewMode::Bookshelf) {
+      constexpr float rowSpacing = 128.0f + 4.0f + 12.0f + 16.0f;
+      float contentH = 20.0f + totalRows * rowSpacing + 8.0f;
+      float maxScroll = std::max(0.0f, contentH - mainH);
+      if (curRow == 0) targetScroll = 0.0f;
+      else if (curRow >= totalRows - 1) targetScroll = maxScroll;
+      else {
+        float rowCenter = 20.0f + curRow * rowSpacing + 64.0f;
+        targetScroll = std::clamp(rowCenter - mainH * 0.5f, 0.0f, maxScroll);
+      }
+    } else {
+      constexpr float cellH = 157.33f + 6.0f + 51.0f;
+      constexpr float rowStep = cellH + 14.0f;
+      float contentH = 16.0f + totalRows * rowStep + 10.0f;
+      float maxScroll = std::max(0.0f, contentH - mainH);
+      if (curRow == 0) targetScroll = 0.0f;
+      else if (curRow >= totalRows - 1) targetScroll = maxScroll;
+      else {
+        float rowCenter = 16.0f + curRow * rowStep + cellH * 0.5f;
+        targetScroll = std::clamp(rowCenter - mainH * 0.5f, 0.0f, maxScroll);
+      }
+    }
+    if (viewChanged) {
+      anim_.animScrollY = targetScroll;
+    } else {
+      anim_.animScrollY = smoothExpDecay(anim_.animScrollY, targetScroll, 15.0f, dt);
+      if (std::fabs(targetScroll - anim_.animScrollY) < 0.2f) {
+        anim_.animScrollY = targetScroll;
+      } else {
+        scrollMoving = true;
+      }
+    }
   }
 
   // Sphere mode simultaneous per-book ease-out interpolation (350ms, matches web transition-all)
@@ -234,12 +288,19 @@ void LibraryView::update(float dt, const LibraryRenderContext& ctx) {
 
   // View switcher pill expansion (500ms)
   int activeViewInt = static_cast<int>(ctx.viewMode);
+  bool modeMoving = false;
   for (int i = 0; i < 8; ++i) {
     float target = (i == activeViewInt) ? 1.0f : 0.0f;
     anim_.modeExpand[i] = smoothExpDecay(anim_.modeExpand[i], target, 10.5f, dt);
+    if (std::fabs(anim_.modeExpand[i] - target) < 0.003f) {
+      anim_.modeExpand[i] = target;
+    } else {
+      modeMoving = true;
+    }
   }
 
   // Ambient wash color interpolation (700ms)
+  bool ambMoving = false;
   if (count > 0) {
     const BookItem& ab = ctx.filteredBooks[safeIdx];
     const ColorRGBA& targetAmb =
@@ -250,7 +311,22 @@ void LibraryView::update(float dt, const LibraryRenderContext& ctx) {
     anim_.ambG = smoothExpDecay(anim_.ambG, static_cast<float>(targetAmb.g), 5.0f, dt);
     anim_.ambB = smoothExpDecay(anim_.ambB, static_cast<float>(targetAmb.b), 5.0f, dt);
     anim_.ambA = smoothExpDecay(anim_.ambA, static_cast<float>(targetAmb.a), 5.0f, dt);
+    if (std::fabs(anim_.ambR - targetAmb.r) < 0.4f) anim_.ambR = static_cast<float>(targetAmb.r);
+    else ambMoving = true;
+    if (std::fabs(anim_.ambG - targetAmb.g) < 0.4f) anim_.ambG = static_cast<float>(targetAmb.g);
+    else ambMoving = true;
+    if (std::fabs(anim_.ambB - targetAmb.b) < 0.4f) anim_.ambB = static_cast<float>(targetAmb.b);
+    else ambMoving = true;
+    if (std::fabs(anim_.ambA - targetAmb.a) < 0.4f) anim_.ambA = static_cast<float>(targetAmb.a);
+    else ambMoving = true;
   }
+
+  bool selMoving = (count > 0) && (std::fabs(anim_.animSelectedIdx - static_cast<float>(safeIdx)) > 0.002f);
+  bool tiltMoving = std::fabs(anim_.animSphereTilt - ctx.sphereTilt) > 0.002f;
+  isActiveAnim_ = selMoving || tiltMoving || scrollMoving || modeMoving || ambMoving ||
+                  (anim_.viewEnterElapsed < 1.0f) ||
+                  (anim_.folderSlideElapsed < 1.0f) ||
+                  (ctx.viewMode == LibraryViewMode::Sphere && anim_.sphereAnimElapsed < 1.0f);
 }
 
 void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
@@ -763,7 +839,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
         float rowCenter = 20.0f + curRow * rowSpacing + cardH * 0.5f;
         targetScroll = std::clamp(rowCenter - mainH * 0.5f, 0.0f, maxScroll);
       }
-      anim_.animScrollY = anim_.animScrollY + (targetScroll - anim_.animScrollY) * 0.22f;
+      (void)targetScroll;
 
       for (int r = 0; r < totalRows; ++r) {
         float rowTop = MAIN_Y + 20.0f + r * rowSpacing - anim_.animScrollY + stageTy;
@@ -829,7 +905,7 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
         float rowCenter = 16.0f + curRow * rowStep + cellH * 0.5f;
         targetScroll = std::clamp(rowCenter - mainH * 0.5f, 0.0f, maxScroll);
       }
-      anim_.animScrollY = anim_.animScrollY + (targetScroll - anim_.animScrollY) * 0.22f;
+      (void)targetScroll;
 
       for (int i = 0; i < count; ++i) {
         int r = i / 5;
@@ -1347,6 +1423,34 @@ void LibraryView::render(Gfx& gfx, const LibraryRenderContext& ctx) {
     };
     drawHintRight("[Select]", IconId::Power,    nvgRGBA(251, 113, 133, 191));
     drawHintRight("[Start]",  IconId::Settings, nvgRGBA(125, 211, 252, 191));
+
+    // Inline system telemetry beside [Start] (unboxed monospace tabular nums)
+    {
+      std::string statsText;
+      if (ctx.sysStats.hasCpu) {
+        statsText += "CPU " + std::to_string(ctx.sysStats.cpuPct) + "%";
+      }
+      if (ctx.sysStats.hasMem) {
+        if (!statsText.empty()) statsText += " · ";
+        statsText += "RAM " + std::to_string(ctx.sysStats.ramUsedMb) + "M";
+      }
+      if (ctx.sysStats.hasTemp) {
+        if (!statsText.empty()) statsText += " · ";
+        statsText += std::to_string(ctx.sysStats.tempC) + "°C";
+      }
+      if (!statsText.empty()) statsText += " · ";
+      statsText += std::to_string(ctx.sysStats.uiFps) + "fps/" +
+                   std::to_string(ctx.sysStats.screenHz) + "Hz";
+
+      float maxStatsW = std::max(40.0f, rx - (hx + 4.0f));
+      nvgFontFace(vg, "mono");
+      nvgFontSize(vg, 9.5f);
+      nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, gfx.ui(186, 200, 218, 225));
+      std::string fitStats = Gfx::truncateEllipsis(vg, statsText, maxStatsW);
+      nvgText(vg, rx, cyF, fitStats.c_str(), nullptr);
+    }
+
     nvgRestore(vg);
   }
 

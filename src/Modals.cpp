@@ -85,9 +85,18 @@ void ModalsRenderer::update(float dt,
   resetPopIf(wasSettingsOpen_, settingsOpen);
   resetPopIf(wasExitOpen_, exitOpen);
 
+  lastDt_ = std::clamp(dt, 0.001f, 0.05f);
   if (modalPopElapsed_ < 1.0f) {
     modalPopElapsed_ = std::min(1.0f, modalPopElapsed_ + dt / 0.22f);
   }
+}
+
+bool ModalsRenderer::isAnimating(bool settingsOpen, bool isRescanning) const {
+  if (modalPopElapsed_ < 1.0f) return true;
+  if (settingsOpen && (isRescanning || std::fabs(settingsBodyH_ - settingsTargetBodyH_) > 0.25f)) {
+    return true;
+  }
+  return false;
 }
 
 void ModalsRenderer::renderSearchModal(Gfx& gfx,
@@ -701,7 +710,11 @@ void ModalsRenderer::renderSettingsModal(Gfx& gfx,
                       : (activeTab == SettingsTab::About) ? 248.0f
                       : (guideSubTab == GuideSubTab::Keys) ? 248.0f
                                                            : 304.0f;
-  settingsBodyH_ = smoothDecay(settingsBodyH_, targetBodyH, 14.0f, 0.016f);
+  settingsTargetBodyH_ = targetBodyH;
+  settingsBodyH_ = smoothDecay(settingsBodyH_, targetBodyH, 14.0f, lastDt_);
+  if (std::fabs(settingsBodyH_ - targetBodyH) < 0.25f) {
+    settingsBodyH_ = targetBodyH;
+  }
 
   float popP = Gfx::cubicBezier(modalPopElapsed_, 0.16f, 1.0f, 0.30f, 1.0f);
   float sc = 0.93f + 0.07f * popP;

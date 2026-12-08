@@ -58,6 +58,7 @@ struct LibraryRenderContext {
   const std::string& clockText;
   BatteryInfo battery;
   const std::string& toastText;
+  SystemStats sysStats;
   float timeSec;
 };
 
@@ -65,9 +66,11 @@ class LibraryView {
 public:
   void update(float dt, const LibraryRenderContext& ctx);
   void render(Gfx& gfx, const LibraryRenderContext& ctx);
+  bool isAnimating() const { return isActiveAnim_; }
 
 private:
   LibraryAnimState anim_;
+  bool isActiveAnim_ = false;
 };
 
 } // namespace cozy

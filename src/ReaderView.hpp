@@ -26,6 +26,7 @@ struct ReaderRenderContext {
   const std::string& clockText;
   BatteryInfo battery;
   const std::string& toastText;
+  SystemStats sysStats;
   float timeSec = 0.0f;
 };
 
@@ -38,8 +39,11 @@ public:
   void invalidateSpreadCache();
   void update(float dt, const ReaderRenderContext& ctx);
   void render(Gfx& gfx, BookStore& store, const ReaderRenderContext& ctx);
+  bool isAnimating() const { return isActiveAnim_; }
 
 private:
+  enum class HAlign { Center = 0, FlushRight, FlushLeft };
+
   void renderSinglePage(NVGcontext* vg,
                         Gfx& gfx,
                         BookStore& store,
@@ -52,6 +56,8 @@ private:
                         float h,
                         const AppSettings& settings,
                         const ThemePalette& theme,
+                        const ColorRGBA& imageBg,
+                        HAlign hAlign,
                         bool compactVertical,
                         bool isPortrait,
                         bool showHud);
@@ -67,9 +73,10 @@ private:
                          float h,
                          const AppSettings& settings,
                          const ThemePalette& theme,
+                         const ColorRGBA& imageBg,
                          bool isPortrait,
                          bool showHud,
-                         bool isComic);
+                         bool isImageBook);
 
   void drawPageCurl(NVGcontext* vg,
                     float w,
@@ -77,10 +84,18 @@ private:
                     float rawT,
                     bool turnNext,
                     bool twoPageSpread,
-                    const ThemePalette& theme,
-                    bool isComic,
+                    const ColorRGBA& sheetColor,
+                    bool darkMode,
                     int oldImg,
                     int newImg);
+
+  ColorRGBA computeTargetImageBg(const Gfx& gfx,
+                                 const BookItem& book,
+                                 int pageIdx,
+                                 const AppSettings& settings,
+                                 const ThemePalette& theme,
+                                 bool forOuter,
+                                 bool& outEdgeFound) const;
 
   int ensureSepiaPaperTexture(NVGcontext* vg);
 
@@ -108,7 +123,16 @@ private:
   float animPanX_ = 0.0f;
   float animPanY_ = 0.0f;
   float tocScrollY_ = 0.0f;
+  float animEdgeR_ = 24.0f;
+  float animEdgeG_ = 28.0f;
+  float animEdgeB_ = 36.0f;
+  float targetEdgeR_ = 24.0f;
+  float targetEdgeG_ = 28.0f;
+  float targetEdgeB_ = 36.0f;
+  bool hasEdgeTarget_ = false;
+  bool hasAnimEdge_ = false;
   std::string lastBookId_;
+  bool isActiveAnim_ = false;
 };
 
 } // namespace cozy

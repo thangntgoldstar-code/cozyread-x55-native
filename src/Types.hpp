@@ -222,11 +222,25 @@ struct AppSettings {
   bool twoPageSpread = true;
   int rotation = 0; // 0, 90, 180, 270
   bool fontSerif = true;
+  bool imageBgEdgeMatch = false;
+  bool showReaderStats = false;
 };
 
 struct BatteryInfo {
   int level = 88;
   bool charging = false;
+};
+
+struct SystemStats {
+  int cpuPct = 0;
+  int ramUsedMb = 0;
+  int ramTotalMb = 0;
+  int tempC = 0;
+  int uiFps = 60;
+  int screenHz = 60;
+  bool hasCpu = false;
+  bool hasMem = false;
+  bool hasTemp = false;
 };
 
 inline const ThemePalette& getThemePalette(ReaderTheme t) {

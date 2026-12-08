@@ -113,6 +113,10 @@ bool App::init(const std::string& portDir, const std::string& booksDir) {
     showToast("Chưa có sách · Xem Cài đặt → Hướng dẫn copy sách", 4.0f);
   }
 
+  BookStore::readSystemStats(sysStats_);
+  frameDirty_ = true;
+  interactionBurstSec_ = 0.6f;
+
   return true;
 }
 
@@ -140,6 +144,58 @@ void App::shutdown() {
 
 void App::onViewportResized(int fbW, int fbH) {
   gfx_.setViewportSize(fbW, fbH);
+  markNeedsRender(0.25f);
+}
+
+void App::setDisplayRefreshHz(int hz) {
+  int safeHz = (hz > 0 && hz <= 240) ? hz : 60;
+  if (sysStats_.screenHz != safeHz) {
+    sysStats_.screenHz = safeHz;
+    frameDirty_ = true;
+  }
+}
+
+void App::setMeasuredUiFps(int fps) {
+  int safeFps = std::clamp(fps, 0, 240);
+  if (sysStats_.uiFps != safeFps) {
+    sysStats_.uiFps = safeFps;
+    bool telemetryVisible = isInReader() ? settings_.showReaderStats : settings_.showHints;
+    if (telemetryVisible) {
+      frameDirty_ = true;
+    }
+  }
+}
+
+void App::markNeedsRender(float burstSec) {
+  frameDirty_ = true;
+  if (burstSec > interactionBurstSec_) {
+    interactionBurstSec_ = burstSec;
+  }
+}
+
+bool App::needsContinuousRender() const {
+  if (interactionBurstSec_ > 0.0f) return true;
+  if (toastTimer_ > 0.0f) return true;
+  if (bookOpenAnimActive_) return true;
+  if (pendingTrigActive_) return true;
+  if (isRescanning_.load()) return true;
+  if (modals_.isAnimating(settingsOpen_, isRescanning_.load())) return true;
+  if (isInReader()) {
+    return readerView_.isAnimating();
+  }
+  return libraryView_.isAnimating();
+}
+
+int App::recommendedWaitMs() const {
+  if (needsContinuousRender()) return 0;
+  if (!isInReader() && !battery_.charging && battery_.level <= 15) {
+    return 100; // gentle 10Hz pulse only when low battery warning is shown
+  }
+  bool telemetryVisible = isInReader() ? settings_.showReaderStats : settings_.showHints;
+  if (telemetryVisible) {
+    return 450; // ~2Hz telemetry update while idle
+  }
+  return 1000; // 1Hz idle clock check, 0 GPU swaps when static
 }
 
 BookItem* App::findBookById(const std::string& id) {
@@ -294,13 +350,27 @@ void App::prefetchReaderPages(const BookItem& book) {
   if (book.format != BookFormat::CBZ && book.format != BookFormat::PDF) return;
   int total = static_cast<int>(book.pages.size());
   if (total <= 0) return;
-  int targetW = (book.format == BookFormat::PDF) ? 1180 : 1600;
-  int offsets[5] = {0, 1, 2, -1, 3};
-  for (int off : offsets) {
-    int p = book.currentPage + off;
-    if (p >= 0 && p < total && book.pages[p].isImagePage && !book.pages[p].imageKey.empty()) {
-      if (gfx_.getImageHandle(book.pages[p].imageKey) <= 0) {
-        store_.requestImageDecode(book.pages[p].imageKey, targetW);
+  int targetW = (book.format == BookFormat::PDF) ? BookStore::READER_PDF_TARGET_W
+                                                 : BookStore::READER_CBZ_TARGET_W;
+  // requestImageDecode uses push_front, so push lowest priority first -> 0, 1, 2, 3 decode first
+  const int forwardOrder[8] = {-2, -1, 5, 4, 3, 2, 1, 0};
+  const int backwardOrder[7] = {4, 3, 2, -2, -1, 1, 0};
+  if (turnNext_) {
+    for (int off : forwardOrder) {
+      int p = book.currentPage + off;
+      if (p >= 0 && p < total && book.pages[p].isImagePage && !book.pages[p].imageKey.empty()) {
+        if (gfx_.getImageHandle(book.pages[p].imageKey) <= 0) {
+          store_.requestImageDecode(book.pages[p].imageKey, targetW);
+        }
+      }
+    }
+  } else {
+    for (int off : backwardOrder) {
+      int p = book.currentPage + off;
+      if (p >= 0 && p < total && book.pages[p].isImagePage && !book.pages[p].imageKey.empty()) {
+        if (gfx_.getImageHandle(book.pages[p].imageKey) <= 0) {
+          store_.requestImageDecode(book.pages[p].imageKey, targetW);
+        }
       }
     }
   }
@@ -849,6 +919,7 @@ void App::handleSearchKeyPress(const std::string& keyLabel) {
 }
 
 void App::onButtonDown(HandheldButton btn) {
+  markNeedsRender(0.30f);
   if (btn == HandheldButton::L2) {
     heldL2_ = true;
     if (heldR2_) {
@@ -872,6 +943,7 @@ void App::onButtonUp(HandheldButton btn) {
 
 void App::onTextChar(char ch) {
   if (!searchOpen_) return;
+  markNeedsRender(0.25f);
   if (ch == '\b' || ch == 127) {
     handleSearchKeyPress("⌫");
     return;
@@ -957,10 +1029,10 @@ void App::handleButton(HandheldButton rawBtn) {
         quickMenuOpen_ = false;
       } else if (menuBtn == HandheldButton::UP) {
         sfx_.playHover();
-        quickMenuIndex_ = (quickMenuIndex_ + 5) % 6;
+        quickMenuIndex_ = (quickMenuIndex_ + 7) % 8;
       } else if (menuBtn == HandheldButton::DOWN) {
         sfx_.playHover();
-        quickMenuIndex_ = (quickMenuIndex_ + 1) % 6;
+        quickMenuIndex_ = (quickMenuIndex_ + 1) % 8;
       } else if (menuBtn == HandheldButton::LEFT || menuBtn == HandheldButton::RIGHT ||
                  menuBtn == HandheldButton::A) {
         int delta = (menuBtn == HandheldButton::LEFT) ? -1 : 1;
@@ -996,6 +1068,21 @@ void App::handleButton(HandheldButton rawBtn) {
           } else {
             cycleRotation();
           }
+        } else if (quickMenuIndex_ == 6) {
+          sfx_.playToggle();
+          settings_.imageBgEdgeMatch = !settings_.imageBgEdgeMatch;
+          readerView_.invalidateSpreadCache();
+          showToast(settings_.imageBgEdgeMatch ? "Nền PDF/CBZ: Theo mép trang"
+                                               : "Nền PDF/CBZ: Theo màu nền");
+          markDirtySave();
+        } else if (quickMenuIndex_ == 7) {
+          sfx_.playToggle();
+          settings_.showReaderStats = !settings_.showReaderStats;
+          if (settings_.showReaderStats) {
+            BookStore::readSystemStats(sysStats_);
+            statsPollTimer_ = 0.0f;
+          }
+          markDirtySave();
         }
       }
       return;
@@ -1348,15 +1435,22 @@ void App::handleButton(HandheldButton rawBtn) {
   }
 }
 
-void App::update(float dt) {
-  dt = std::clamp(dt, 0.0f, 0.05f);
-  timeSec_ += dt;
+void App::update(float realDt) {
+  float wallDt = std::clamp(realDt, 0.0f, 2.0f);
+  float dt = std::clamp(realDt, 0.001f, 0.05f);
+  timeSec_ += wallDt;
   sinceLastPressSec_ += dt;
+  if (interactionBurstSec_ > 0.0f) {
+    interactionBurstSec_ = std::max(0.0f, interactionBurstSec_ - wallDt);
+  }
 
   // Poll async worker decoded images & PDF metadata
   std::vector<DecodedImage> imgs;
   std::vector<BookStore::PdfMetaUpdate> pdfs;
   store_.pollWorkerResults(imgs, pdfs);
+  if (!imgs.empty() || !pdfs.empty()) {
+    markNeedsRender(0.25f);
+  }
   bool readerNeedsRefresh = false;
 
   for (const auto& img : imgs) {
@@ -1417,6 +1511,7 @@ void App::update(float dt) {
             b->pages.push_back(std::move(pg));
           }
         }
+        prefetchReaderPages(*b);
         readerNeedsRefresh = true;
       }
     }
@@ -1455,6 +1550,7 @@ void App::update(float dt) {
     isRescanning_ = false;
     sfx_.playToggle();
     showToast("Đã quét lại thư mục Books");
+    markNeedsRender(0.35f);
     markDirtySave(true);
   }
 
@@ -1469,16 +1565,18 @@ void App::update(float dt) {
         settings_.brightness = std::clamp(settings_.brightness + delta, 20, 100);
         sfx_.playToggle();
         showToast("Độ sáng: " + std::to_string(settings_.brightness) + "%");
+        markNeedsRender(0.20f);
         markDirtySave();
       }
     }
   }
 
   if (toastTimer_ > 0.0f) {
-    toastTimer_ -= dt;
+    toastTimer_ -= wallDt;
     if (toastTimer_ <= 0.0f) {
       toastTimer_ = 0.0f;
       toastText_.clear();
+      frameDirty_ = true;
     }
   }
 
@@ -1486,11 +1584,12 @@ void App::update(float dt) {
     bookOpenAnimElapsed_ += dt;
     if (bookOpenAnimElapsed_ >= 0.48f) {
       bookOpenAnimActive_ = false;
+      frameDirty_ = true;
     }
   }
 
   if (!activeBookId_.empty() && !bookOpenAnimActive_) {
-    readingAccumSec_ += dt;
+    readingAccumSec_ += wallDt;
     if (readingAccumSec_ >= 15.0f) {
       int64_t add = static_cast<int64_t>(readingAccumSec_);
       readingAccumSec_ -= static_cast<float>(add);
@@ -1502,17 +1601,32 @@ void App::update(float dt) {
   }
 
   if (saveDirty_) {
-    saveDebounceSec_ -= dt;
+    saveDebounceSec_ -= wallDt;
     if (saveDebounceSec_ <= 0.0f) {
       saveDirty_ = false;
       store_.saveState(buildStateBundle(), books_);
     }
   }
 
-  statusPollTimer_ += dt;
+  statusPollTimer_ += wallDt;
   if (statusPollTimer_ >= 10.0f) {
     statusPollTimer_ = 0.0f;
+    std::string prevClk = clockText_;
+    BatteryInfo prevBat = battery_;
     refreshClockAndBattery();
+    if (prevClk != clockText_ || prevBat.level != battery_.level || prevBat.charging != battery_.charging) {
+      frameDirty_ = true;
+    }
+  }
+
+  bool telemetryVisible = isInReader() ? settings_.showReaderStats : settings_.showHints;
+  if (telemetryVisible) {
+    statsPollTimer_ += wallDt;
+    if (statsPollTimer_ >= 1.0f) {
+      statsPollTimer_ = 0.0f;
+      BookStore::readSystemStats(sysStats_);
+      frameDirty_ = true;
+    }
   }
 
   if (filteredDirty_) {
@@ -1538,6 +1652,7 @@ void App::update(float dt) {
       clockText_,
       battery_,
       toastText_,
+      sysStats_,
       timeSec_
     };
     readerView_.update(dt, rctx);
@@ -1553,6 +1668,7 @@ void App::update(float dt) {
       clockText_,
       battery_,
       toastText_,
+      sysStats_,
       timeSec_
     };
     libraryView_.update(dt, lctx);
@@ -1567,6 +1683,7 @@ void App::update(float dt) {
 }
 
 void App::render() {
+  frameDirty_ = false;
   gfx_.setUiDisplayAdjust(settings_.uiBrightness, settings_.uiTone);
   glViewport(0, 0, gfx_.fbWidth(), gfx_.fbHeight());
   NVGcolor bgClr = gfx_.ui(4, 6, 11, 255);
@@ -1592,6 +1709,7 @@ void App::render() {
       clockText_,
       battery_,
       toastText_,
+      sysStats_,
       timeSec_
     };
     readerView_.render(gfx_, store_, rctx);
@@ -1607,6 +1725,7 @@ void App::render() {
       clockText_,
       battery_,
       toastText_,
+      sysStats_,
       timeSec_
     };
     libraryView_.render(gfx_, lctx);

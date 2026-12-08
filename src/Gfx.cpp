@@ -389,20 +389,45 @@ void Gfx::uploadDecodedImage(const DecodedImage& img) {
     images_.erase(it);
   }
 
-  // LRU eviction if > 60 textures
-  while (images_.size() >= 60) {
-    auto oldest = images_.begin();
-    for (auto jt = images_.begin(); jt != images_.end(); ++jt) {
-      if (jt->second.lastUsedTick < oldest->second.lastUsedTick) oldest = jt;
+  bool isIncomingThumb = (img.key.rfind("thumb:", 0) == 0);
+  // Keep ample texture budget (80 slots) and avoid evicting active reader pages when loading library thumbs
+  while (images_.size() >= 80) {
+    size_t thumbCount = 0;
+    for (const auto& kv : images_) {
+      if (kv.first.rfind("thumb:", 0) == 0) ++thumbCount;
     }
-    if (oldest->second.nvgHandle > 0) nvgDeleteImage(vg_, oldest->second.nvgHandle);
-    images_.erase(oldest);
+    auto victim = images_.end();
+    if (!isIncomingThumb || thumbCount > 44) {
+      for (auto jt = images_.begin(); jt != images_.end(); ++jt) {
+        if (jt->first.rfind("thumb:", 0) == 0) {
+          if (victim == images_.end() || jt->second.lastUsedTick < victim->second.lastUsedTick) {
+            victim = jt;
+          }
+        }
+      }
+    }
+    if (victim == images_.end()) {
+      victim = images_.begin();
+      for (auto jt = images_.begin(); jt != images_.end(); ++jt) {
+        if (jt->second.lastUsedTick < victim->second.lastUsedTick) victim = jt;
+      }
+    }
+    if (victim == images_.end()) break;
+    if (victim->second.nvgHandle > 0) nvgDeleteImage(vg_, victim->second.nvgHandle);
+    images_.erase(victim);
   }
 
   int handle = nvgCreateImageRGBA(vg_, img.width, img.height, 0, img.rgba.data());
   if (handle > 0) {
-    images_[img.key] = {handle, img.width, img.height, ++tick_};
-    if (img.key.rfind("thumb:", 0) == 0) {
+    CachedImage ci;
+    ci.nvgHandle = handle;
+    ci.width = img.width;
+    ci.height = img.height;
+    ci.lastUsedTick = ++tick_;
+    ci.edgeColor = img.edgeColor;
+    ci.hasEdgeColor = img.hasEdgeColor;
+    images_[img.key] = ci;
+    if (isIncomingThumb) {
       invalidateBookCover(img.key.substr(6));
     }
   }
@@ -441,6 +466,13 @@ bool Gfx::getImageSize(const std::string& key, int& outW, int& outH) {
   if (it == images_.end()) return false;
   outW = it->second.width;
   outH = it->second.height;
+  return true;
+}
+
+bool Gfx::getImageEdgeColor(const std::string& key, ColorRGBA& outColor) const {
+  auto it = images_.find(key);
+  if (it == images_.end() || !it->second.hasEdgeColor) return false;
+  outColor = it->second.edgeColor;
   return true;
 }
 

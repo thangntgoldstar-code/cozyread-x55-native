@@ -36,6 +36,13 @@ public:
   bool isSearchOpen() const { return searchOpen_; }
   bool isInReader() const { return !activeBookId_.empty(); }
 
+  void setDisplayRefreshHz(int hz);
+  void setMeasuredUiFps(int fps);
+  bool needsContinuousRender() const;
+  bool shouldRenderFrame() const { return frameDirty_ || needsContinuousRender(); }
+  int recommendedWaitMs() const;
+  void markNeedsRender(float burstSec = 0.25f);
+
 private:
   BookItem* findBookById(const std::string& id);
   const BookItem* findBookById(const std::string& id) const;
@@ -170,10 +177,14 @@ private:
   bool saveDirty_ = false;
   float saveDebounceSec_ = 0.0f;
 
-  // Clock & battery
+  // Clock & battery & system telemetry
   std::string clockText_ = "12:00";
   BatteryInfo battery_{88, false};
   float statusPollTimer_ = 0.0f;
+  SystemStats sysStats_{};
+  float statsPollTimer_ = 0.0f;
+  bool frameDirty_ = true;
+  float interactionBurstSec_ = 0.5f;
 };
 
 } // namespace cozy
