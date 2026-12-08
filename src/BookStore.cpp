@@ -1325,45 +1325,89 @@ ColorRGBA computeCoverAmbientColor(const uint8_t* rgba, int w, int h) {
   };
 }
 
-bool computePageEdgeColor(const uint8_t* rgba, int w, int h, ColorRGBA& outColor) {
-  if (!rgba || w <= 2 || h <= 2) return false;
-  int stripW = std::max(2, static_cast<int>(std::round(w * 0.06f)));
-  int stepY = std::max(1, h / 48);
-  int stepX = std::max(1, stripW / 6);
+bool computePageEdgeProfile(const uint8_t* rgba, int w, int h, PageEdgeProfile& outProf) {
+  outProf = PageEdgeProfile{};
+  if (!rgba || w <= 4 || h <= 4) return false;
 
-  double sumR = 0.0, sumG = 0.0, sumB = 0.0;
-  uint64_t count = 0;
+  constexpr int N = PageEdgeProfile::kSegs;
+  const int bandX = std::clamp(static_cast<int>(std::round(w * 0.025f)), 3, 18);
+  const int bandY = std::clamp(static_cast<int>(std::round(h * 0.025f)), 3, 18);
+  const int inset = (w >= 48 && h >= 48) ? 2 : 0;
 
-  for (int y = 0; y < h; y += stepY) {
-    const size_t rowBase = static_cast<size_t>(y) * w * 4;
-    for (int x = 0; x < stripW; x += stepX) {
-      size_t iL = rowBase + static_cast<size_t>(x) * 4;
-      if (rgba[iL + 3] >= 128) {
-        sumR += rgba[iL + 0];
-        sumG += rgba[iL + 1];
-        sumB += rgba[iL + 2];
-        ++count;
-      }
-      int xr = w - 1 - x;
-      if (xr >= 0 && xr < w) {
-        size_t iR = rowBase + static_cast<size_t>(xr) * 4;
-        if (rgba[iR + 3] >= 128) {
-          sumR += rgba[iR + 0];
-          sumG += rgba[iR + 1];
-          sumB += rgba[iR + 2];
-          ++count;
+  auto sampleBoxAvg = [&](int x0, int y0, int x1, int y1, ColorRGBA& dst) -> bool {
+    x0 = std::clamp(x0, 0, w - 1);
+    y0 = std::clamp(y0, 0, h - 1);
+    x1 = std::clamp(x1, x0 + 1, w);
+    y1 = std::clamp(y1, y0 + 1, h);
+    int sx = std::max(1, (x1 - x0) / 10);
+    int sy = std::max(1, (y1 - y0) / 6);
+    double sr = 0.0, sg = 0.0, sb = 0.0;
+    uint64_t cnt = 0;
+    for (int y = y0; y < y1; y += sy) {
+      const size_t row = static_cast<size_t>(y) * w * 4;
+      for (int x = x0; x < x1; x += sx) {
+        size_t i = row + static_cast<size_t>(x) * 4;
+        if (rgba[i + 3] >= 128) {
+          sr += rgba[i + 0];
+          sg += rgba[i + 1];
+          sb += rgba[i + 2];
+          ++cnt;
         }
       }
     }
+    if (cnt == 0) return false;
+    dst = {
+      static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(sr / cnt)), 0, 255)),
+      static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(sg / cnt)), 0, 255)),
+      static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(sb / cnt)), 0, 255)),
+      255
+    };
+    return true;
+  };
+
+  double avgR = 0.0, avgG = 0.0, avgB = 0.0;
+  int avgCnt = 0;
+
+  for (int s = 0; s < N; ++s) {
+    int x0 = (s * w) / N;
+    int x1 = ((s + 1) * w) / N;
+    int y0 = (s * h) / N;
+    int y1 = ((s + 1) * h) / N;
+
+    if (sampleBoxAvg(x0, inset, x1, bandY, outProf.top[s])) {
+      avgR += outProf.top[s].r;
+      avgG += outProf.top[s].g;
+      avgB += outProf.top[s].b;
+      ++avgCnt;
+    }
+    if (sampleBoxAvg(x0, h - bandY, x1, h - inset, outProf.bottom[s])) {
+      avgR += outProf.bottom[s].r;
+      avgG += outProf.bottom[s].g;
+      avgB += outProf.bottom[s].b;
+      ++avgCnt;
+    }
+    if (sampleBoxAvg(inset, y0, bandX, y1, outProf.left[s])) {
+      avgR += outProf.left[s].r;
+      avgG += outProf.left[s].g;
+      avgB += outProf.left[s].b;
+      ++avgCnt;
+    }
+    if (sampleBoxAvg(w - bandX, y0, w - inset, y1, outProf.right[s])) {
+      avgR += outProf.right[s].r;
+      avgG += outProf.right[s].g;
+      avgB += outProf.right[s].b;
+      ++avgCnt;
+    }
   }
 
-  if (count == 0) return false;
-  outColor = {
-    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(sumR / count)), 0, 255)),
-    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(sumG / count)), 0, 255)),
-    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(sumB / count)), 0, 255)),
+  if (avgCnt == 0) return false;
+  outProf.avg = {
+    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(avgR / avgCnt)), 0, 255)),
+    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(avgG / avgCnt)), 0, 255)),
+    static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(avgB / avgCnt)), 0, 255)),
     255
   };
+  outProf.valid = true;
   return true;
 }
 
@@ -1395,7 +1439,16 @@ void BookStore::init(const std::string& portDir, const std::string& booksDir) {
   workerThread_ = std::thread(&BookStore::workerLoop, this);
 }
 
+void BookStore::setWakeCallback(std::function<void()> cb) {
+  std::lock_guard<std::mutex> lock(wakeMtx_);
+  wakeCallback_ = std::move(cb);
+}
+
 void BookStore::shutdown() {
+  {
+    std::lock_guard<std::mutex> lock(wakeMtx_);
+    wakeCallback_ = nullptr;
+  }
   stopWorker_.store(true);
   jobCv_.notify_all();
   if (workerThread_.joinable()) {
@@ -2104,11 +2157,20 @@ void BookStore::requestImageDecode(const std::string& key, int targetWidth) {
   }
 
   std::lock_guard<std::mutex> lock(jobMtx_);
-  for (const auto& existing : jobQueue_) {
-    if (existing.key == key) return;
+  bool isPageJob = (job.kind == WorkerJob::Kind::PdfPage || job.kind == WorkerJob::Kind::CbzPage);
+  for (auto it = jobQueue_.begin(); it != jobQueue_.end(); ++it) {
+    if (it->key == key) {
+      if (isPageJob && it != jobQueue_.begin()) {
+        WorkerJob promoted = std::move(*it);
+        jobQueue_.erase(it);
+        jobQueue_.push_front(std::move(promoted));
+        jobCv_.notify_one();
+      }
+      return;
+    }
   }
   // Prioritize active page renders ahead of background thumbnails/PDF meta
-  if (job.kind == WorkerJob::Kind::PdfPage || job.kind == WorkerJob::Kind::CbzPage) {
+  if (isPageJob) {
     jobQueue_.push_front(std::move(job));
   } else {
     jobQueue_.push_back(std::move(job));
@@ -2179,6 +2241,15 @@ void BookStore::workerLoop() {
       jobQueue_.pop_front();
     }
 
+    auto notifyWake = [&]() {
+      std::function<void()> cb;
+      {
+        std::lock_guard<std::mutex> wl(wakeMtx_);
+        cb = wakeCallback_;
+      }
+      if (cb) cb();
+    };
+
     if (job.kind == WorkerJob::Kind::ThumbFile) {
       std::vector<uint8_t> buf;
       DecodedImage img;
@@ -2190,8 +2261,11 @@ void BookStore::workerLoop() {
           img.hasDominantColor = true;
         }
       }
-      std::lock_guard<std::mutex> lock(outMtx_);
-      readyImages_.push_back(std::move(img));
+      {
+        std::lock_guard<std::mutex> lock(outMtx_);
+        readyImages_.push_back(std::move(img));
+      }
+      notifyWake();
     } else if (job.kind == WorkerJob::Kind::CbzPage) {
       std::vector<std::string> entries;
       {
@@ -2213,7 +2287,8 @@ void BookStore::workerLoop() {
             if (ptr) {
               img.ok = decodeImageBufferToRGBA(ctx, static_cast<const uint8_t*>(ptr), sz, job.targetWidth, img.width, img.height, img.rgba);
               if (img.ok) {
-                img.hasEdgeColor = computePageEdgeColor(img.rgba.data(), img.width, img.height, img.edgeColor);
+                img.hasEdgeColor = computePageEdgeProfile(img.rgba.data(), img.width, img.height, img.edgeProfile);
+                img.edgeColor = img.edgeProfile.avg;
               }
               mz_free(ptr);
             }
@@ -2221,8 +2296,11 @@ void BookStore::workerLoop() {
           mz_zip_reader_end(&zip);
         }
       }
-      std::lock_guard<std::mutex> lock(outMtx_);
-      readyImages_.push_back(std::move(img));
+      {
+        std::lock_guard<std::mutex> lock(outMtx_);
+        readyImages_.push_back(std::move(img));
+      }
+      notifyWake();
     } else if (job.kind == WorkerJob::Kind::PdfPage) {
       DecodedImage img;
       img.key = job.key;
@@ -2258,7 +2336,8 @@ void BookStore::workerLoop() {
               }
             }
             img.ok = true;
-            img.hasEdgeColor = computePageEdgeColor(img.rgba.data(), img.width, img.height, img.edgeColor);
+            img.hasEdgeColor = computePageEdgeProfile(img.rgba.data(), img.width, img.height, img.edgeProfile);
+            img.edgeColor = img.edgeProfile.avg;
           }
         }
         fz_always(ctx) {
@@ -2267,8 +2346,11 @@ void BookStore::workerLoop() {
         }
         fz_catch(ctx) {}
       }
-      std::lock_guard<std::mutex> lock(outMtx_);
-      readyImages_.push_back(std::move(img));
+      {
+        std::lock_guard<std::mutex> lock(outMtx_);
+        readyImages_.push_back(std::move(img));
+      }
+      notifyWake();
     } else if (job.kind == WorkerJob::Kind::PdfMeta) {
       fz_document* doc = ensurePdfOpen(job.filePath);
       if (doc && ctx) {
@@ -2390,8 +2472,11 @@ void BookStore::workerLoop() {
           }
         }
 
-        std::lock_guard<std::mutex> lock(outMtx_);
-        readyPdfUpdates_.push_back(std::move(upd));
+        {
+          std::lock_guard<std::mutex> lock(outMtx_);
+          readyPdfUpdates_.push_back(std::move(upd));
+        }
+        notifyWake();
       }
     }
   }

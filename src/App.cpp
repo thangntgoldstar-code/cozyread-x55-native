@@ -121,6 +121,9 @@ bool App::init(const std::string& portDir, const std::string& booksDir) {
 }
 
 void App::shutdown() {
+  wakeCallback_ = nullptr;
+  store_.setWakeCallback(nullptr);
+
   if (rescanThread_.joinable()) {
     rescanThread_.join();
   }
@@ -140,6 +143,11 @@ void App::shutdown() {
   sfx_.shutdown();
   gfx_.shutdown();
   store_.shutdown();
+}
+
+void App::setWorkerWakeCallback(std::function<void()> cb) {
+  wakeCallback_ = std::move(cb);
+  store_.setWakeCallback(wakeCallback_);
 }
 
 void App::onViewportResized(int fbW, int fbH) {
@@ -862,6 +870,7 @@ void App::startRescan() {
       rescanOutFolderCount_ = folderCount;
     }
     rescanFinished_ = true;
+    if (wakeCallback_) wakeCallback_();
   });
 }
 
@@ -1677,7 +1686,7 @@ void App::update(float realDt) {
       sysStats_,
       timeSec_
     };
-    readerView_.update(dt, rctx);
+    readerView_.update(dt, gfx_, rctx);
   } else {
     LibraryRenderContext lctx{
       filteredBooks_,

@@ -22,6 +22,7 @@ struct DecodedImage {
   bool hasDominantColor = false;
   ColorRGBA edgeColor{0x12, 0x16, 0x20, 255};
   bool hasEdgeColor = false;
+  PageEdgeProfile edgeProfile;
   bool ok = false;
 };
 
@@ -46,6 +47,7 @@ public:
 
   void init(const std::string& portDir, const std::string& booksDir);
   void shutdown();
+  void setWakeCallback(std::function<void()> cb);
 
   // Scans / loads cache.json + progress.json
   PersistedStateBundle loadInitial(std::vector<BookItem>& outBooks,
@@ -149,6 +151,8 @@ private:
   std::mutex outMtx_;
   std::vector<DecodedImage> readyImages_;
   std::vector<PdfMetaUpdate> readyPdfUpdates_;
+  std::mutex wakeMtx_;
+  std::function<void()> wakeCallback_;
   std::mutex cacheFileMtx_;
 };
 

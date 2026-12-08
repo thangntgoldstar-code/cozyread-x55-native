@@ -54,6 +54,112 @@ Vec2 quadPt(Vec2 p0, Vec2 c, Vec2 p1, float t) {
   };
 }
 
+Vec2 coonsPt(Vec2 fTop, Vec2 topCtrl, Vec2 tTop,
+             Vec2 fBot, Vec2 botCtrl, Vec2 tBot,
+             Vec2 foldCtrl, Vec2 outerCtrl,
+             float s, float v) {
+  Vec2 topS = quadPt(fTop, topCtrl, tTop, s);
+  Vec2 botS = quadPt(fBot, botCtrl, tBot, s);
+  Vec2 leftV = quadPt(fTop, foldCtrl, fBot, v);
+  Vec2 rightV = quadPt(tTop, outerCtrl, tBot, v);
+  float invS = 1.0f - s;
+  float invV = 1.0f - v;
+  Vec2 bil{
+    invS * invV * fTop.x + s * invV * tTop.x + invS * v * fBot.x + s * v * tBot.x,
+    invS * invV * fTop.y + s * invV * tTop.y + invS * v * fBot.y + s * v * tBot.y
+  };
+  return {
+    invV * topS.x + v * botS.x + invS * leftV.x + s * rightV.x - bil.x,
+    invV * topS.y + v * botS.y + invS * leftV.y + s * rightV.y - bil.y
+  };
+}
+
+ColorRGBA sampleSeg(const ColorRGBA* segs, float t) {
+  float s = std::clamp(t * static_cast<float>(PageEdgeProfile::kSegs) - 0.5f,
+                       0.0f, static_cast<float>(PageEdgeProfile::kSegs - 1));
+  int i0 = static_cast<int>(std::floor(s));
+  int i1 = std::min(PageEdgeProfile::kSegs - 1, i0 + 1);
+  float f = s - static_cast<float>(i0);
+  return {
+    static_cast<uint8_t>(std::llround(segs[i0].r + (segs[i1].r - segs[i0].r) * f)),
+    static_cast<uint8_t>(std::llround(segs[i0].g + (segs[i1].g - segs[i0].g) * f)),
+    static_cast<uint8_t>(std::llround(segs[i0].b + (segs[i1].b - segs[i0].b) * f)),
+    255
+  };
+}
+
+struct CurlGeometry {
+  Vec2 fTop, fBot, tTop, tBot;
+  Vec2 foldCtrl;
+  float foldMidY = 0.0f;
+  Vec2 topArchCtrl, outerCtrl, botArchCtrl;
+  float p = 0.0f;
+  float sheenFade = 1.0f;
+  float singleFade = 1.0f;
+};
+
+CurlGeometry buildCurlGeometry(float w, float h, float rawT, bool turnNext, bool twoPageSpread) {
+  CurlGeometry g;
+  float p = Gfx::easeInOutSine(rawT);
+  g.p = p;
+  auto mx = [&](float x) -> float { return turnNext ? x : (w - x); };
+
+  float pBot = std::min(1.0f, p + 0.34f * std::sin(NVG_PI * p));
+  float pTop = std::max(0.0f, p - 0.22f * std::sin(NVG_PI * p));
+
+  float tipBotX = twoPageSpread ? w * (1.0f - pBot) : w * (1.0f - pBot * 2.0f);
+  float tipTopX = twoPageSpread ? w * (1.0f - pTop) : w * (1.0f - pTop * 2.0f);
+
+  float crestBotX = std::max(twoPageSpread ? w * 0.5f : 0.0f, (w + tipBotX) * 0.5f);
+  float crestTopX = std::max(twoPageSpread ? w * 0.5f : 0.0f, (w + tipTopX) * 0.5f);
+
+  float liftBot = std::sin(pBot * NVG_PI) * (h * 0.125f);
+  float liftTop = std::sin(pTop * NVG_PI) * (h * 0.04f);
+
+  float tipBotY = h - liftBot;
+  float tipTopY = liftTop;
+
+  g.fTop = {mx(crestTopX), 0.0f};
+  g.fBot = {mx(crestBotX), h};
+  g.tTop = {mx(tipTopX), tipTopY};
+  g.tBot = {mx(tipBotX), tipBotY};
+
+  float foldMidX = (g.fTop.x + g.fBot.x) * 0.5f;
+  g.foldMidY = h * 0.52f;
+  g.foldCtrl = {foldMidX + (turnNext ? -1.0f : 1.0f) * std::sin(p * NVG_PI) * 10.0f, g.foldMidY};
+
+  g.topArchCtrl = {mx((crestTopX + tipTopX) * 0.5f),
+                   std::max(1.0f, tipTopY * 0.15f - std::sin(p * NVG_PI) * 4.0f)};
+  g.outerCtrl = {mx((tipTopX + tipBotX) * 0.5f - std::sin(p * NVG_PI) * 12.0f),
+                 (tipTopY + tipBotY) * 0.5f};
+  g.botArchCtrl = {mx((tipBotX + crestBotX) * 0.5f - 6.0f),
+                   std::min(h - 1.0f, h - liftBot * 0.2f)};
+
+  g.sheenFade = rawT > 0.85f ? std::max(0.0f, 1.0f - (rawT - 0.85f) / 0.15f) : 1.0f;
+  g.singleFade = (!twoPageSpread && rawT > 0.82f)
+                     ? std::max(0.0f, 1.0f - (rawT - 0.82f) / 0.18f)
+                     : 1.0f;
+  return g;
+}
+
+void computeImageDestRect(int iw, int ih,
+                          float x, float y, float w, float h,
+                          bool flushLeft, bool flushRight,
+                          float& outDx, float& outDy, float& outDw, float& outDh) {
+  float padL = flushLeft ? 0.0f : 4.0f;
+  float padR = flushRight ? 0.0f : 4.0f;
+  float padY = 4.0f;
+  float availW = std::max(1.0f, w - padL - padR);
+  float availH = std::max(1.0f, h - padY * 2.0f);
+  float sc = std::min(availW / std::max(1, iw), availH / std::max(1, ih));
+  outDw = iw * sc;
+  outDh = ih * sc;
+  outDx = x + (w - outDw) * 0.5f;
+  if (flushRight) outDx = x + w - outDw;
+  else if (flushLeft) outDx = x;
+  outDy = y + (h - outDh) * 0.5f;
+}
+
 } // namespace
 
 ReaderView::~ReaderView() {
@@ -67,9 +173,135 @@ void ReaderView::shutdown(Gfx& gfx) {
     nvgDeleteImage(gfx.vg(), sepiaPaperImg_);
     sepiaPaperImg_ = 0;
   }
+  if (gfx.vg()) {
+    for (auto& kv : edgeTexCache_) {
+      if (kv.second.nvgImg > 0) nvgDeleteImage(gfx.vg(), kv.second.nvgImg);
+    }
+  }
+  edgeTexCache_.clear();
   gfx.freeFbo(curFbo_); curFbo_ = nullptr;
   gfx.freeFbo(oldFbo_); oldFbo_ = nullptr;
   gfx.freeFbo(newFbo_); newFbo_ = nullptr;
+}
+
+int ReaderView::ensureEdgeFieldTex(NVGcontext* vg, const std::string& key, const PageEdgeProfile& prof) {
+  if (!vg || key.empty() || !prof.valid) return 0;
+  auto it = edgeTexCache_.find(key);
+  if (it != edgeTexCache_.end()) {
+    it->second.tick = ++edgeTexTick_;
+    return it->second.nvgImg;
+  }
+
+  while (edgeTexCache_.size() >= 24) {
+    auto oldest = edgeTexCache_.begin();
+    for (auto jt = edgeTexCache_.begin(); jt != edgeTexCache_.end(); ++jt) {
+      if (jt->second.tick < oldest->second.tick) oldest = jt;
+    }
+    if (oldest->second.nvgImg > 0) nvgDeleteImage(vg, oldest->second.nvgImg);
+    edgeTexCache_.erase(oldest);
+  }
+
+  constexpr int N = 16;
+  uint8_t rgba[N * N * 4];
+  for (int y = 0; y < N; ++y) {
+    float v = static_cast<float>(y) / static_cast<float>(N - 1);
+    ColorRGBA cL = sampleSeg(prof.left, v);
+    ColorRGBA cR = sampleSeg(prof.right, v);
+    float dT = v;
+    float dB = 1.0f - v;
+    for (int x = 0; x < N; ++x) {
+      float u = static_cast<float>(x) / static_cast<float>(N - 1);
+      ColorRGBA cT = sampleSeg(prof.top, u);
+      ColorRGBA cB = sampleSeg(prof.bottom, u);
+      float dL = u;
+      float dR = 1.0f - u;
+      constexpr float eps = 0.0001f;
+      float wT = 1.0f / (dT * dT + eps);
+      float wB = 1.0f / (dB * dB + eps);
+      float wL = 1.0f / (dL * dL + eps);
+      float wR = 1.0f / (dR * dR + eps);
+      float wSum = wT + wB + wL + wR;
+      size_t idx = static_cast<size_t>(y * N + x) * 4;
+      rgba[idx + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround((cT.r * wT + cB.r * wB + cL.r * wL + cR.r * wR) / wSum)), 0, 255));
+      rgba[idx + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround((cT.g * wT + cB.g * wB + cL.g * wL + cR.g * wR) / wSum)), 0, 255));
+      rgba[idx + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround((cT.b * wT + cB.b * wB + cL.b * wL + cR.b * wR) / wSum)), 0, 255));
+      rgba[idx + 3] = 255;
+    }
+  }
+
+  int handle = nvgCreateImageRGBA(vg, N, N, 0, rgba);
+  if (handle > 0) {
+    edgeTexCache_[key] = {handle, ++edgeTexTick_};
+  }
+  return handle;
+}
+
+void ReaderView::drawPageEdgeExtensionBg(NVGcontext* vg,
+                                         Gfx& gfx,
+                                         const BookPage& page,
+                                         float rx,
+                                         float ry,
+                                         float rw,
+                                         float rh,
+                                         HAlign hAlign,
+                                         const AppSettings& settings,
+                                         const ThemePalette& theme,
+                                         float padTop,
+                                         float padBot,
+                                         float alpha,
+                                         float layoutWOverride) {
+  if (rw <= 0.5f || rh <= 0.5f || alpha <= 0.005f) return;
+
+  bool drewEdge = false;
+  if (settings.imageBgEdgeMatch && page.isImagePage && !page.imageKey.empty()) {
+    PageEdgeProfile prof;
+    int iw = 1, ih = 1;
+    if (gfx.getImageEdgeProfile(page.imageKey, prof) &&
+        gfx.getImageSize(page.imageKey, iw, ih)) {
+      int edgeTex = ensureEdgeFieldTex(vg, page.imageKey, prof);
+      if (edgeTex > 0) {
+        float innerY = ry + padTop;
+        float innerH = std::max(1.0f, rh - padTop - padBot);
+        float slotW = (layoutWOverride > 0.0f) ? std::min(rw, layoutWOverride) : rw;
+        float slotX = (layoutWOverride > 0.0f) ? (rx + (rw - slotW) * 0.5f) : rx;
+        float dx = slotX, dy = innerY, dw = slotW, dh = innerH;
+        computeImageDestRect(iw, ih, slotX, innerY, slotW, innerH,
+                             hAlign == HAlign::FlushLeft,
+                             hAlign == HAlign::FlushRight,
+                             dx, dy, dw, dh);
+        nvgSave(vg);
+        nvgIntersectScissor(vg, rx, ry, rw, rh);
+        NVGpaint pat = nvgImagePattern(vg, dx, dy, std::max(1.0f, dw), std::max(1.0f, dh),
+                                       0.0f, edgeTex, alpha);
+        nvgBeginPath(vg);
+        nvgRect(vg, rx, ry, rw, rh);
+        nvgFillPaint(vg, pat);
+        nvgFill(vg);
+        nvgRestore(vg);
+        drewEdge = true;
+      }
+    }
+  }
+
+  if (!drewEdge) {
+    nvgSave(vg);
+    nvgIntersectScissor(vg, rx, ry, rw, rh);
+    nvgBeginPath(vg);
+    nvgRect(vg, rx, ry, rw, rh);
+    nvgFillColor(vg, Gfx::toNvg(theme.pageBg, alpha));
+    nvgFill(vg);
+    if (settings.readerTheme == ReaderTheme::Sepia) {
+      int paperTex = ensureSepiaPaperTexture(vg);
+      if (paperTex > 0) {
+        NVGpaint paperPat = nvgImagePattern(vg, 0, 0, 256.0f, 256.0f, 0.0f, paperTex, 0.85f * alpha);
+        nvgBeginPath(vg);
+        nvgRect(vg, rx, ry, rw, rh);
+        nvgFillPaint(vg, paperPat);
+        nvgFill(vg);
+      }
+    }
+    nvgRestore(vg);
+  }
 }
 
 int ReaderView::ensureSepiaPaperTexture(NVGcontext* vg) {
@@ -109,7 +341,6 @@ int ReaderView::ensureSepiaPaperTexture(NVGcontext* vg) {
     return (a + (b - a) * ux) * (1.0f - uy) + (c + (d - c) * ux) * uy;
   };
 
-  // Base organic cloud mottling + fine laid grain
   std::vector<float> accumR(static_cast<size_t>(W) * H, 0.0f);
   std::vector<float> accumG(static_cast<size_t>(W) * H, 0.0f);
   std::vector<float> accumB(static_cast<size_t>(W) * H, 0.0f);
@@ -120,7 +351,6 @@ int ReaderView::ensureSepiaPaperTexture(NVGcontext* vg) {
       float cloud = smoothNoise(x / 32.0f, y / 32.0f, 8, 101U) * 0.6f +
                     smoothNoise(x / 16.0f, y / 16.0f, 16, 202U) * 0.4f;
       float fine = static_cast<float>(hashU32(static_cast<uint32_t>(y * W + x) * 2654435761U) & 0xFFU) / 255.0f;
-      // Warm cotton tint deviation around neutral
       float delta = (cloud - 0.5f) * 0.55f + (fine - 0.5f) * 0.45f;
       size_t p = static_cast<size_t>(y) * W + x;
       if (delta >= 0.0f) {
@@ -137,7 +367,6 @@ int ReaderView::ensureSepiaPaperTexture(NVGcontext* vg) {
     }
   }
 
-  // Subtle cellulose micro-fibers (wrapped toroidally so tiles seamlessly)
   auto blendPixel = [&](int px, int py, float r, float g, float b, float a) {
     int wx = ((px % W) + W) % W;
     int wy = ((py % H) + H) % H;
@@ -194,7 +423,6 @@ int ReaderView::ensureSepiaPaperTexture(NVGcontext* vg) {
 
   for (size_t i = 0; i < static_cast<size_t>(W) * H; ++i) {
     uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(accumA[i])), 0, 255));
-    // Store premultiplied RGBA for NanoVG
     float af = a / 255.0f;
     rgba[i * 4 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(accumR[i] * af)), 0, 255));
     rgba[i * 4 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(accumG[i] * af)), 0, 255));
@@ -210,7 +438,7 @@ void ReaderView::invalidateSpreadCache() {
   curCacheSig_.clear();
 }
 
-void ReaderView::update(float dt, const ReaderRenderContext& ctx) {
+void ReaderView::update(float dt, const Gfx& gfx, const ReaderRenderContext& ctx) {
   if (lastBookId_ != ctx.book.id) {
     lastBookId_ = ctx.book.id;
     animRotationDeg_ = static_cast<float>(ctx.settings.rotation);
@@ -224,9 +452,10 @@ void ReaderView::update(float dt, const ReaderRenderContext& ctx) {
     tocScrollY_ = 0.0f;
     hasEdgeTarget_ = false;
     hasAnimEdge_ = false;
+    lateRevealAlpha_ = 1.0f;
+    wasWaitingCurImg_ = false;
   }
 
-  // Smooth rotation shortest angle
   float rotDiff = static_cast<float>(ctx.settings.rotation) - animRotationDeg_;
   while (rotDiff > 180.0f) rotDiff -= 360.0f;
   while (rotDiff < -180.0f) rotDiff += 360.0f;
@@ -245,19 +474,12 @@ void ReaderView::update(float dt, const ReaderRenderContext& ctx) {
   animPanY_ = smoothStepDecay(animPanY_, ctx.panY, 18.0f, dt);
   if (std::fabs(animPanY_ - ctx.panY) < 0.1f) animPanY_ = ctx.panY;
 
-  if (ctx.settings.imageBgEdgeMatch && hasEdgeTarget_) {
-    animEdgeR_ = smoothStepDecay(animEdgeR_, targetEdgeR_, 12.0f, dt);
-    animEdgeG_ = smoothStepDecay(animEdgeG_, targetEdgeG_, 12.0f, dt);
-    animEdgeB_ = smoothStepDecay(animEdgeB_, targetEdgeB_, 12.0f, dt);
-    if (std::fabs(animEdgeR_ - targetEdgeR_) < 0.5f) animEdgeR_ = targetEdgeR_;
-    if (std::fabs(animEdgeG_ - targetEdgeG_) < 0.5f) animEdgeG_ = targetEdgeG_;
-    if (std::fabs(animEdgeB_ - targetEdgeB_) < 0.5f) animEdgeB_ = targetEdgeB_;
-  }
-
   if (ctx.turnAnimKey != activeTurnKey_ && ctx.turnAnimKey > 0) {
     activeTurnKey_ = ctx.turnAnimKey;
     int curIdx = std::clamp(ctx.book.currentPage, 0, std::max(0, static_cast<int>(ctx.book.pages.size()) - 1));
     int fromIdx = std::clamp(ctx.turnFromPage, 0, std::max(0, static_cast<int>(ctx.book.pages.size()) - 1));
+    lateRevealAlpha_ = 1.0f;
+    wasWaitingCurImg_ = false;
     if (fromIdx != curIdx && ctx.settings.pageTurnMode != PageTurnMode::Instant) {
       turnRunning_ = true;
       turnNeedsCapture_ = true;
@@ -283,12 +505,61 @@ void ReaderView::update(float dt, const ReaderRenderContext& ctx) {
     }
   }
 
+  // Resolve outer fallback ambient & late decode reveal BEFORE stepping animations
+  const ThemePalette& theme = getThemePalette(ctx.settings.readerTheme);
+  int totalP = static_cast<int>(ctx.book.pages.size());
+  int curIdx = totalP > 0 ? std::clamp(ctx.book.currentPage, 0, totalP - 1) : 0;
+  bool hasImagePage = (curIdx < totalP && ctx.book.pages[curIdx].isImagePage);
+  bool isImageBook = (ctx.book.format == BookFormat::CBZ || ctx.book.format == BookFormat::PDF || hasImagePage);
+
+  if (isImageBook && !turnRunning_) {
+    const BookPage& cp = (curIdx < totalP) ? ctx.book.pages[curIdx] : BookPage{};
+    PageEdgeProfile tmpProf;
+    bool curReady = !cp.isImagePage || cp.imageKey.empty() || gfx.getImageEdgeProfile(cp.imageKey, tmpProf);
+    if (!curReady) {
+      wasWaitingCurImg_ = true;
+    } else if (wasWaitingCurImg_) {
+      wasWaitingCurImg_ = false;
+      lateRevealAlpha_ = 0.0f;
+    }
+  } else if (turnRunning_) {
+    wasWaitingCurImg_ = false;
+    lateRevealAlpha_ = 1.0f;
+  }
+
+  if (lateRevealAlpha_ < 1.0f) {
+    lateRevealAlpha_ = std::min(1.0f, lateRevealAlpha_ + dt / 0.16f);
+  }
+
+  bool edgeFound = false;
+  ColorRGBA rawEdgeBg = computeTargetImageBg(gfx, ctx.book, curIdx, ctx.settings, theme, true, edgeFound);
+  if (isImageBook && ctx.settings.imageBgEdgeMatch && edgeFound) {
+    targetEdgeR_ = rawEdgeBg.r;
+    targetEdgeG_ = rawEdgeBg.g;
+    targetEdgeB_ = rawEdgeBg.b;
+    hasEdgeTarget_ = true;
+    if (!hasAnimEdge_) {
+      animEdgeR_ = targetEdgeR_;
+      animEdgeG_ = targetEdgeG_;
+      animEdgeB_ = targetEdgeB_;
+      hasAnimEdge_ = true;
+    }
+    animEdgeR_ = smoothStepDecay(animEdgeR_, targetEdgeR_, 14.0f, dt);
+    animEdgeG_ = smoothStepDecay(animEdgeG_, targetEdgeG_, 14.0f, dt);
+    animEdgeB_ = smoothStepDecay(animEdgeB_, targetEdgeB_, 14.0f, dt);
+    if (std::fabs(animEdgeR_ - targetEdgeR_) < 0.5f) animEdgeR_ = targetEdgeR_;
+    if (std::fabs(animEdgeG_ - targetEdgeG_) < 0.5f) animEdgeG_ = targetEdgeG_;
+    if (std::fabs(animEdgeB_ - targetEdgeB_) < 0.5f) animEdgeB_ = targetEdgeB_;
+  } else {
+    hasEdgeTarget_ = false;
+  }
+
   float hudTarget = ctx.showHud ? 1.0f : 0.0f;
   bool animEdge = ctx.settings.imageBgEdgeMatch && hasEdgeTarget_ &&
                   (std::fabs(animEdgeR_ - targetEdgeR_) > 0.5f ||
                    std::fabs(animEdgeG_ - targetEdgeG_) > 0.5f ||
                    std::fabs(animEdgeB_ - targetEdgeB_) > 0.5f);
-  isActiveAnim_ = turnRunning_ || animEdge ||
+  isActiveAnim_ = turnRunning_ || animEdge || (lateRevealAlpha_ < 0.999f) ||
                   (std::fabs(animRotationDeg_ - static_cast<float>(ctx.settings.rotation)) > 0.05f) ||
                   (std::fabs(hudSlide_ - hudTarget) > 0.002f) ||
                   (std::fabs(animZoom_ - ctx.zoomLevel) > 0.002f) ||
@@ -366,40 +637,25 @@ void ReaderView::renderSinglePage(NVGcontext* vg,
 
   if (page.isImagePage || !page.imageKey.empty()) {
     bool isPdf = (book.format == BookFormat::PDF);
-    nvgBeginPath(vg);
-    nvgRect(vg, x, y, w, h);
-    nvgFillColor(vg, Gfx::toNvg(imageBg));
-    nvgFill(vg);
-    if (!settings.imageBgEdgeMatch && settings.readerTheme == ReaderTheme::Sepia) {
-      int paperTex = ensureSepiaPaperTexture(vg);
-      if (paperTex > 0) {
-        NVGpaint paperPat = nvgImagePattern(vg, 0, 0, 256.0f, 256.0f, 0.0f, paperTex, 1.0f);
-        nvgBeginPath(vg);
-        nvgRect(vg, x, y, w, h);
-        nvgFillPaint(vg, paperPat);
-        nvgFill(vg);
-      }
-    }
+    drawPageEdgeExtensionBg(vg, gfx, page, x, y, w, h, hAlign, settings, theme, 0.0f, 0.0f, 1.0f);
 
-    float lum = 0.299f * imageBg.r + 0.587f * imageBg.g + 0.114f * imageBg.b;
+    ColorRGBA cornerCol = imageBg;
+    PageEdgeProfile prof;
+    if (settings.imageBgEdgeMatch && gfx.getImageEdgeProfile(page.imageKey, prof)) {
+      cornerCol = prof.bottom[PageEdgeProfile::kSegs - 1];
+    }
+    float lum = 0.299f * cornerCol.r + 0.587f * cornerCol.g + 0.114f * cornerCol.b;
     bool darkBg = (lum < 128.0f);
 
     int imgHandle = gfx.getImageHandle(page.imageKey);
     if (imgHandle > 0) {
       int iw = 1, ih = 1;
       gfx.getImageSize(page.imageKey, iw, ih);
-      float padL = (hAlign == HAlign::FlushLeft) ? 0.0f : 4.0f;
-      float padR = (hAlign == HAlign::FlushRight) ? 0.0f : 4.0f;
-      float padY = 4.0f;
-      float availW = std::max(1.0f, w - padL - padR);
-      float availH = std::max(1.0f, h - padY * 2.0f);
-      float sc = std::min(availW / std::max(1, iw), availH / std::max(1, ih));
-      float dw = iw * sc;
-      float dh = ih * sc;
-      float dx = x + (w - dw) * 0.5f;
-      if (hAlign == HAlign::FlushRight) dx = x + w - dw;
-      else if (hAlign == HAlign::FlushLeft) dx = x;
-      float dy = y + (h - dh) * 0.5f;
+      float dx = x, dy = y, dw = w, dh = h;
+      computeImageDestRect(iw, ih, x, y, w, h,
+                           hAlign == HAlign::FlushLeft,
+                           hAlign == HAlign::FlushRight,
+                           dx, dy, dw, dh);
       NVGpaint p = nvgImagePattern(vg, dx, dy, dw, dh, 0.0f, imgHandle, 1.0f);
       nvgBeginPath(vg);
       nvgRect(vg, dx, dy, dw, dh);
@@ -423,7 +679,7 @@ void ReaderView::renderSinglePage(NVGcontext* vg,
     nvgFontFace(vg, "mono");
     nvgFontSize(vg, 9.5f);
     nvgTextAlign(vg, NVG_ALIGN_RIGHT | NVG_ALIGN_BOTTOM);
-    nvgFillColor(vg, darkBg ? nvgRGBA(255, 255, 255, 140) : nvgRGBA(15, 23, 42, 140));
+    nvgFillColor(vg, darkBg ? nvgRGBA(255, 255, 255, 165) : nvgRGBA(15, 23, 42, 165));
     nvgText(vg, x + w - 10.0f, y + h - 8.0f, numStr, nullptr);
 
     nvgRestore(vg);
@@ -615,22 +871,6 @@ void ReaderView::renderSpreadToFbo(Gfx& gfx,
   glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
   nvgBeginFrame(vg, w, h, dpr);
 
-  ColorRGBA resolvedBg = isImageBook ? imageBg : theme.pageBg;
-  nvgBeginPath(vg);
-  nvgRect(vg, 0, 0, w, h);
-  nvgFillColor(vg, Gfx::toNvg(resolvedBg));
-  nvgFill(vg);
-  if ((!isImageBook || !settings.imageBgEdgeMatch) && settings.readerTheme == ReaderTheme::Sepia) {
-    int paperTex = ensureSepiaPaperTexture(vg);
-    if (paperTex > 0) {
-      NVGpaint paperPat = nvgImagePattern(vg, 0, 0, 256.0f, 256.0f, 0.0f, paperTex, 0.85f);
-      nvgBeginPath(vg);
-      nvgRect(vg, 0, 0, w, h);
-      nvgFillPaint(vg, paperPat);
-      nvgFill(vg);
-    }
-  }
-
   int totalP = static_cast<int>(book.pages.size());
   int safeIdx = totalP > 0 ? std::clamp(pageIdx, 0, totalP - 1) : 0;
   BookPage fallback;
@@ -661,15 +901,33 @@ void ReaderView::renderSpreadToFbo(Gfx& gfx,
       renderSinglePage(vg, gfx, store, book, p2, safeIdx + 2, halfW, 0, halfW, h,
                        settings, theme, imageBg, HAlign::FlushLeft, false, isPortrait, showHud);
 
-      float lum = 0.299f * resolvedBg.r + 0.587f * resolvedBg.g + 0.114f * resolvedBg.b;
+      ColorRGBA avgCol = imageBg;
+      PageEdgeProfile prof1, prof2;
+      if (settings.imageBgEdgeMatch) {
+        bool ok1 = p1.isImagePage && gfx.getImageEdgeProfile(p1.imageKey, prof1);
+        bool ok2 = p2.isImagePage && gfx.getImageEdgeProfile(p2.imageKey, prof2);
+        if (ok1 && ok2) {
+          avgCol = {
+            static_cast<uint8_t>((static_cast<int>(prof1.avg.r) + prof2.avg.r) / 2),
+            static_cast<uint8_t>((static_cast<int>(prof1.avg.g) + prof2.avg.g) / 2),
+            static_cast<uint8_t>((static_cast<int>(prof1.avg.b) + prof2.avg.b) / 2),
+            255
+          };
+        } else if (ok1) {
+          avgCol = prof1.avg;
+        } else if (ok2) {
+          avgCol = prof2.avg;
+        }
+      }
+      float lum = 0.299f * avgCol.r + 0.587f * avgCol.g + 0.114f * avgCol.b;
       bool darkImg = (lum < 128.0f);
       NVGcolor spineCol = isImageBook ? (darkImg ? nvgRGBA(0, 0, 0, 72) : Gfx::toNvg(theme.gutter))
                                       : Gfx::toNvg(theme.gutter);
 
-      NVGpaint gutterGrad = nvgLinearGradient(vg, halfW, 0, halfW + 16.0f, 0,
+      NVGpaint gutterGrad = nvgLinearGradient(vg, halfW, 0, halfW + 14.0f, 0,
                                               spineCol, nvgRGBA(0, 0, 0, 0));
       nvgBeginPath(vg);
-      nvgRect(vg, halfW, 0, 16.0f, h);
+      nvgRect(vg, halfW, 0, 14.0f, h);
       nvgFillPaint(vg, gutterGrad);
       nvgFill(vg);
 
@@ -683,260 +941,14 @@ void ReaderView::renderSpreadToFbo(Gfx& gfx,
   } else {
     float singleW = std::min(780.0f, w);
     float singleX = (w - singleW) * 0.5f;
+    // Fill full spread width seamlessly with single page's extended edge field matching singleW dest rect
+    drawPageEdgeExtensionBg(vg, gfx, p1, 0.0f, 0.0f, w, h, HAlign::Center, settings, theme, 0.0f, 0.0f, 1.0f, singleW);
     renderSinglePage(vg, gfx, store, book, p1, safeIdx + 1, singleX, 0, singleW, h,
                      settings, theme, imageBg, HAlign::Center, false, isPortrait, showHud);
   }
 
   nvgEndFrame(vg);
   nvgluBindFramebuffer(nullptr);
-}
-
-void ReaderView::drawPageCurl(NVGcontext* vg,
-                              float w,
-                              float h,
-                              float rawT,
-                              bool turnNext,
-                              bool twoPageSpread,
-                              const ColorRGBA& sheetColor,
-                              bool darkMode,
-                              int oldImg,
-                              int newImg) {
-  float p = Gfx::easeInOutSine(rawT);
-  NVGcolor sheetCol = Gfx::toNvg(sheetColor);
-
-  // 1. Base Layer: OLD page snapshot
-  {
-    NVGpaint pat = nvgImagePattern(vg, 0, 0, w, h, 0.0f, oldImg, 1.0f);
-    nvgBeginPath(vg);
-    nvgRect(vg, 0, 0, w, h);
-    nvgFillPaint(vg, pat);
-    nvgFill(vg);
-  }
-
-  if (p > 0.002f) {
-    auto mx = [&](float x) -> float { return turnNext ? x : (w - x); };
-
-    float pBot = std::min(1.0f, p + 0.34f * std::sin(NVG_PI * p));
-    float pTop = std::max(0.0f, p - 0.22f * std::sin(NVG_PI * p));
-
-    float tipBotX = twoPageSpread ? w * (1.0f - pBot) : w * (1.0f - pBot * 2.0f);
-    float tipTopX = twoPageSpread ? w * (1.0f - pTop) : w * (1.0f - pTop * 2.0f);
-
-    float crestBotX = std::max(twoPageSpread ? w * 0.5f : 0.0f, (w + tipBotX) * 0.5f);
-    float crestTopX = std::max(twoPageSpread ? w * 0.5f : 0.0f, (w + tipTopX) * 0.5f);
-
-    float liftBot = std::sin(pBot * NVG_PI) * (h * 0.125f);
-    float liftTop = std::sin(pTop * NVG_PI) * (h * 0.04f);
-
-    float tipBotY = h - liftBot;
-    float tipTopY = liftTop;
-
-    Vec2 fTop{mx(crestTopX), 0.0f};
-    Vec2 fBot{mx(crestBotX), h};
-    Vec2 tTop{mx(tipTopX), tipTopY};
-    Vec2 tBot{mx(tipBotX), tipBotY};
-
-    float foldMidX = (fTop.x + fBot.x) * 0.5f;
-    float foldMidY = h * 0.52f;
-    float foldCtrlX = foldMidX + (turnNext ? -1.0f : 1.0f) * std::sin(p * NVG_PI) * 10.0f;
-
-    Vec2 topArchCtrl{mx((crestTopX + tipTopX) * 0.5f),
-                     std::max(1.0f, tipTopY * 0.15f - std::sin(p * NVG_PI) * 4.0f)};
-    Vec2 outerCtrl{mx((tipTopX + tipBotX) * 0.5f - std::sin(p * NVG_PI) * 12.0f),
-                   (tipTopY + tipBotY) * 0.5f};
-    Vec2 botArchCtrl{mx((tipBotX + crestBotX) * 0.5f - 6.0f),
-                     std::min(h - 1.0f, h - liftBot * 0.2f)};
-
-    float sheenFade = rawT > 0.85f ? std::max(0.0f, 1.0f - (rawT - 0.85f) / 0.15f) : 1.0f;
-
-    // 2. Uncovered NEW page behind fold crease
-    {
-      // Clip to revealed side via scissor-less path fill with newImg
-      nvgSave(vg);
-      nvgBeginPath(vg);
-      if (turnNext) {
-        nvgMoveTo(vg, fTop.x, 0.0f);
-        nvgLineTo(vg, w, 0.0f);
-        nvgLineTo(vg, w, h);
-        nvgLineTo(vg, fBot.x, h);
-        nvgQuadTo(vg, foldCtrlX, foldMidY, fTop.x, 0.0f);
-      } else {
-        nvgMoveTo(vg, 0.0f, 0.0f);
-        nvgLineTo(vg, fTop.x, 0.0f);
-        nvgQuadTo(vg, foldCtrlX, foldMidY, fBot.x, h);
-        nvgLineTo(vg, 0.0f, h);
-      }
-      nvgClosePath(vg);
-      NVGpaint pat = nvgImagePattern(vg, 0, 0, w, h, 0.0f, newImg, 1.0f);
-      nvgFillPaint(vg, pat);
-      nvgFill(vg);
-
-      if (sheenFade > 0.01f) {
-        float fxAvg = (fTop.x + fBot.x) * 0.5f;
-        float sSpan = turnNext ? 42.0f : -42.0f;
-        NVGcolor c0 = darkMode
-                          ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.26f * sheenFade))
-                          : nvgRGBA(40, 28, 12, static_cast<uint8_t>(255 * 0.11f * sheenFade));
-        NVGpaint revShadow = nvgLinearGradient(vg, fxAvg - (turnNext ? 4.0f : -4.0f), h * 0.5f,
-                                               fxAvg + sSpan, h * 0.5f, c0, nvgRGBA(0, 0, 0, 0));
-        nvgFillPaint(vg, revShadow);
-        nvgFill(vg);
-      }
-      nvgRestore(vg);
-    }
-
-    float singleFade = (!twoPageSpread && rawT > 0.82f)
-                           ? std::max(0.0f, 1.0f - (rawT - 0.82f) / 0.18f)
-                           : 1.0f;
-    if (singleFade > 0.01f) {
-      float shadowDx = turnNext ? -1.0f : 1.0f;
-
-      // 3. Soft airborne drop shadow onto old page beneath lifted flap
-      if (sheenFade > 0.01f) {
-        nvgSave(vg);
-        nvgBeginPath(vg);
-        nvgMoveTo(vg, fTop.x, fTop.y);
-        nvgQuadTo(vg, topArchCtrl.x + shadowDx * 10.0f, topArchCtrl.y + 6.0f,
-                  tTop.x + shadowDx * 14.0f, tTop.y + 10.0f);
-        nvgQuadTo(vg, outerCtrl.x + shadowDx * 18.0f, outerCtrl.y + 12.0f,
-                  tBot.x + shadowDx * 14.0f, tBot.y + 12.0f);
-        nvgQuadTo(vg, botArchCtrl.x + shadowDx * 10.0f, botArchCtrl.y + 6.0f,
-                  fBot.x, fBot.y);
-        nvgQuadTo(vg, foldCtrlX, foldMidY, fTop.x, fTop.y);
-        nvgClosePath(vg);
-
-        float tipMidX = (tTop.x + tBot.x) * 0.5f;
-        float tipMidY = (tTop.y + tBot.y) * 0.5f;
-        NVGcolor endCol = darkMode
-                              ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.30f * sheenFade * singleFade))
-                              : nvgRGBA(30, 20, 10, static_cast<uint8_t>(255 * 0.12f * sheenFade * singleFade));
-        NVGpaint dropGrad = nvgLinearGradient(vg, tipMidX + shadowDx * 18.0f, tipMidY + 10.0f,
-                                              foldCtrlX, foldMidY, nvgRGBA(0, 0, 0, 0), endCol);
-        nvgFillPaint(vg, dropGrad);
-        nvgFill(vg);
-        nvgRestore(vg);
-      }
-
-      // 4. Curved 3D Turning Sheet
-      auto traceSheet = [&]() {
-        nvgBeginPath(vg);
-        nvgMoveTo(vg, fTop.x, fTop.y);
-        nvgQuadTo(vg, topArchCtrl.x, topArchCtrl.y, tTop.x, tTop.y);
-        nvgQuadTo(vg, outerCtrl.x, outerCtrl.y, tBot.x, tBot.y);
-        nvgQuadTo(vg, botArchCtrl.x, botArchCtrl.y, fBot.x, fBot.y);
-        nvgQuadTo(vg, foldCtrlX, foldMidY, fTop.x, fTop.y);
-        nvgClosePath(vg);
-      };
-
-      nvgSave(vg);
-      nvgGlobalAlpha(vg, singleFade);
-      traceSheet();
-      nvgFillColor(vg, sheetCol);
-      nvgFill(vg);
-
-      // Strip-map turning page texture onto curved sheet
-      int strips = twoPageSpread ? 22 : 16;
-      float texAlpha = twoPageSpread ? std::min(1.0f, 0.25f + p * 0.75f) : 0.09f;
-      int texImg = twoPageSpread ? newImg : oldImg;
-      float halfW = w * 0.5f;
-
-      for (int i = 0; i < strips; ++i) {
-        float s0 = static_cast<float>(i) / strips;
-        float s1 = static_cast<float>(i + 1) / strips;
-        Vec2 top0 = quadPt(fTop, topArchCtrl, tTop, s0);
-        Vec2 top1 = quadPt(fTop, topArchCtrl, tTop, s1);
-        Vec2 bot0 = quadPt(fBot, botArchCtrl, tBot, s0);
-        Vec2 bot1 = quadPt(fBot, botArchCtrl, tBot, s1);
-
-        float dstX = std::min({top0.x, top1.x, bot0.x, bot1.x});
-        float dstMaxX = std::max({top0.x, top1.x, bot0.x, bot1.x});
-        float dstY = std::min(top0.y, top1.y);
-        float dstMaxY = std::max(bot0.y, bot1.y);
-        float dstW = dstMaxX - dstX;
-        float dstH = dstMaxY - dstY;
-
-        float srcX = twoPageSpread
-                         ? (turnNext ? halfW * (1.0f - s1) : halfW + halfW * s0)
-                         : (turnNext ? w * (1.0f - s1) : w * s0);
-        float srcW = (twoPageSpread ? halfW : w) * (s1 - s0);
-
-        if (dstW >= 0.35f && dstH >= 1.0f && srcW >= 0.35f) {
-          float scaleX = dstW / srcW;
-          float scaleY = dstH / h;
-          float patW = w * scaleX;
-          float patH = h * scaleY;
-          float patOx = dstX - srcX * scaleX;
-          float patOy = dstY;
-
-          nvgBeginPath(vg);
-          nvgMoveTo(vg, top0.x, top0.y);
-          nvgLineTo(vg, top1.x, top1.y);
-          nvgLineTo(vg, bot1.x, bot1.y);
-          nvgLineTo(vg, bot0.x, bot0.y);
-          nvgClosePath(vg);
-          NVGpaint stripPat = nvgImagePattern(vg, patOx, patOy, patW, patH, 0.0f, texImg,
-                                              singleFade * texAlpha);
-          nvgFillPaint(vg, stripPat);
-          nvgFill(vg);
-        }
-      }
-
-      // Cylindrical highlight & bend shading
-      if (sheenFade > 0.01f) {
-        traceSheet();
-        float tipMidX = (tTop.x + tBot.x) * 0.5f;
-        float tipMidY = (tTop.y + tBot.y) * 0.5f;
-        NVGcolor hi = darkMode
-                          ? nvgRGBA(255, 255, 255, static_cast<uint8_t>(255 * 0.12f * sheenFade * 0.78f))
-                          : nvgRGBA(255, 255, 255, static_cast<uint8_t>(255 * 0.38f * sheenFade * 0.78f));
-        NVGcolor sh = darkMode
-                          ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.28f * sheenFade * 0.78f))
-                          : nvgRGBA(60, 42, 20, static_cast<uint8_t>(255 * 0.12f * sheenFade * 0.78f));
-        float midX = tipMidX + (foldCtrlX - tipMidX) * 0.38f;
-        float midY = tipMidY + (foldMidY - tipMidY) * 0.38f;
-        NVGpaint highlightGrad = nvgLinearGradient(vg, tipMidX, tipMidY, midX, midY,
-                                                   nvgRGBA(255, 255, 255, 16), hi);
-        nvgFillPaint(vg, highlightGrad);
-        nvgFill(vg);
-
-        float midX2 = tipMidX + (foldCtrlX - tipMidX) * 0.76f;
-        float midY2 = tipMidY + (foldMidY - tipMidY) * 0.76f;
-        NVGpaint bendGrad = nvgLinearGradient(vg, midX2, midY2, foldCtrlX, foldMidY,
-                                              nvgRGBA(0, 0, 0, 0), sh);
-        nvgFillPaint(vg, bendGrad);
-        nvgFill(vg);
-      }
-      nvgRestore(vg);
-
-      // Delicate paper edge stroke
-      if (sheenFade > 0.01f) {
-        traceSheet();
-        nvgStrokeColor(vg, darkMode
-                               ? nvgRGBA(255, 255, 255, static_cast<uint8_t>(255 * 0.14f * sheenFade * singleFade * 0.85f))
-                               : nvgRGBA(110, 85, 55, static_cast<uint8_t>(255 * 0.16f * sheenFade * singleFade * 0.85f)));
-        nvgStrokeWidth(vg, 0.9f);
-        nvgStroke(vg);
-      }
-
-      // Subtle spine gutter shadow
-      if (twoPageSpread && sheenFade > 0.01f) {
-        NVGcolor cMid = darkMode
-                            ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.28f * sheenFade * 0.8f))
-                            : nvgRGBA(60, 42, 20, static_cast<uint8_t>(255 * 0.11f * sheenFade * 0.8f));
-        NVGpaint gL = nvgLinearGradient(vg, w * 0.5f - 12.0f, 0, w * 0.5f, 0, nvgRGBA(0, 0, 0, 0), cMid);
-        nvgBeginPath(vg);
-        nvgRect(vg, w * 0.5f - 12.0f, 0, 12.0f, h);
-        nvgFillPaint(vg, gL);
-        nvgFill(vg);
-
-        NVGpaint gR = nvgLinearGradient(vg, w * 0.5f, 0, w * 0.5f + 12.0f, 0, cMid, nvgRGBA(0, 0, 0, 0));
-        nvgBeginPath(vg);
-        nvgRect(vg, w * 0.5f, 0, 12.0f, h);
-        nvgFillPaint(vg, gR);
-        nvgFill(vg);
-      }
-    }
-  }
 }
 
 void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& ctx) {
@@ -972,175 +984,115 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
     }
   }
 
-  // Resolve margin / outer viewport background color (theme or smooth sampled outer page edge)
-  bool edgeFound = false;
-  ColorRGBA rawEdgeBg = computeTargetImageBg(gfx, ctx.book, curIdx, ctx.settings, theme, false, edgeFound);
-  ColorRGBA resolvedPageBg = theme.pageBg;
   ColorRGBA resolvedOuterBg = theme.bg;
-  if (isImageBook && ctx.settings.imageBgEdgeMatch && edgeFound) {
-    targetEdgeR_ = rawEdgeBg.r;
-    targetEdgeG_ = rawEdgeBg.g;
-    targetEdgeB_ = rawEdgeBg.b;
-    hasEdgeTarget_ = true;
-    if (!hasAnimEdge_) {
-      animEdgeR_ = targetEdgeR_;
-      animEdgeG_ = targetEdgeG_;
-      animEdgeB_ = targetEdgeB_;
-      hasAnimEdge_ = true;
-    }
-    resolvedPageBg = {
+  if (isImageBook && ctx.settings.imageBgEdgeMatch && hasAnimEdge_) {
+    resolvedOuterBg = {
       static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(animEdgeR_)), 0, 255)),
       static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(animEdgeG_)), 0, 255)),
       static_cast<uint8_t>(std::clamp(static_cast<int>(std::llround(animEdgeB_)), 0, 255)),
       255
     };
-    resolvedOuterBg = resolvedPageBg;
-  } else {
-    hasEdgeTarget_ = false;
   }
+  ColorRGBA fallbackSpreadBg = resolvedOuterBg;
 
-  // Check if current spread snapshot needs updating
   bool hasCurImg = (curIdx < totalP && ctx.book.pages[curIdx].isImagePage &&
                     gfx.getImageHandle(ctx.book.pages[curIdx].imageKey) > 0);
   bool hasNextImg = (curIdx + 1 < totalP && ctx.book.pages[curIdx + 1].isImagePage &&
                      gfx.getImageHandle(ctx.book.pages[curIdx + 1].imageKey) > 0);
 
-  char sigBuf[256];
-  std::snprintf(sigBuf, sizeof(sigBuf), "%s|%d|%d|%d|%d|%.1f|%d|%d|%d|%d|%.1f|%d|%u,%u,%u",
+  char sigBuf[192];
+  std::snprintf(sigBuf, sizeof(sigBuf), "%s|%d|%d|%d|%d|%.1f|%d|%d|%d|%d|%.1f|%d",
                 ctx.book.id.c_str(), curIdx, static_cast<int>(ctx.settings.readerTheme),
                 ctx.settings.fontSize, ctx.settings.twoPageSpread ? 1 : 0,
                 static_cast<float>(ctx.settings.lineHeight), ctx.settings.fontSerif ? 1 : 0,
                 ctx.settings.rotation, ctx.showHud ? 1 : 0,
                 (hasCurImg ? 1 : 0) + (hasNextImg ? 2 : 0), spreadH,
-                ctx.settings.imageBgEdgeMatch ? 1 : 0,
-                resolvedPageBg.r, resolvedPageBg.g, resolvedPageBg.b);
+                ctx.settings.imageBgEdgeMatch ? 1 : 0);
 
-  // If turn animation just started on this frame, capture oldFbo_ and newFbo_
+  // Capture turning snapshots once when turn starts — each uses its OWN independent edge profile!
   if (turnRunning_ && turnNeedsCapture_) {
     turnNeedsCapture_ = false;
     bool oldEdge = false;
     ColorRGBA oldPageBg = computeTargetImageBg(gfx, ctx.book, capturedFromPage_, ctx.settings, theme, false, oldEdge);
     ColorRGBA oldSpreadBg = (isImageBook && ctx.settings.imageBgEdgeMatch && oldEdge) ? oldPageBg : theme.pageBg;
+    bool newEdge = false;
+    ColorRGBA newPageBg = computeTargetImageBg(gfx, ctx.book, capturedToPage_, ctx.settings, theme, false, newEdge);
+    ColorRGBA newSpreadBg = (isImageBook && ctx.settings.imageBgEdgeMatch && newEdge) ? newPageBg : theme.pageBg;
+
     renderSpreadToFbo(gfx, store, oldFbo_, oldFboW_, oldFboH_, ctx.book, capturedFromPage_,
                       spreadW, spreadH, ctx.settings, theme, oldSpreadBg, isPortrait, ctx.showHud, isImageBook);
     renderSpreadToFbo(gfx, store, newFbo_, newFboW_, newFboH_, ctx.book, capturedToPage_,
-                      spreadW, spreadH, ctx.settings, theme, resolvedPageBg, isPortrait, ctx.showHud, isImageBook);
+                      spreadW, spreadH, ctx.settings, theme, newSpreadBg, isPortrait, ctx.showHud, isImageBook);
   }
   if (curCacheSig_ != sigBuf) {
     curCacheSig_ = sigBuf;
     renderSpreadToFbo(gfx, store, curFbo_, curFboW_, curFboH_, ctx.book, curIdx,
-                      spreadW, spreadH, ctx.settings, theme, resolvedPageBg, isPortrait, ctx.showHud, isImageBook);
+                      spreadW, spreadH, ctx.settings, theme, fallbackSpreadBg, isPortrait, ctx.showHud, isImageBook);
   }
 
-  // Begin main screen NanoVG frame
-  glViewport(0, 0, gfx.fbWidth(), gfx.fbHeight());
-  nvgBeginFrame(vg, LOGICAL_W, LOGICAL_H, gfx.dpr());
-
-  // Outer container background
-  NVGcolor outerBg = Gfx::toNvg(resolvedOuterBg);
-  nvgBeginPath(vg);
-  nvgRect(vg, 0, 0, LOGICAL_W, LOGICAL_H);
-  nvgFillColor(vg, outerBg);
-  nvgFill(vg);
-
-  // Apply virtual rotated viewport transform centered on (LOGICAL_W/2, LOGICAL_H/2)
-  nvgSave(vg);
-  nvgTranslate(vg, LOGICAL_W * 0.5f, LOGICAL_H * 0.5f);
-  nvgRotate(vg, animRotationDeg_ * NVG_PI / 180.0f);
-  nvgTranslate(vg, -virtualW * 0.5f, -virtualH * 0.5f);
-  nvgScissor(vg, 0, 0, virtualW, virtualH);
-
-  // Virtual viewport background
-  nvgBeginPath(vg);
-  nvgRect(vg, 0, 0, virtualW, virtualH);
-  nvgFillColor(vg, outerBg);
-  nvgFill(vg);
-
-  // BOOK READING AREA (Zoom + Pan inside [0, hudTop, spreadW, spreadH])
-  nvgSave(vg);
-  nvgScissor(vg, 0, hudTop, spreadW, spreadH);
-  nvgBeginPath(vg);
-  nvgRect(vg, 0, hudTop, spreadW, spreadH);
-  nvgFillColor(vg, outerBg);
-  nvgFill(vg);
-  if ((!isImageBook || !ctx.settings.imageBgEdgeMatch) && ctx.settings.readerTheme == ReaderTheme::Sepia) {
-    int paperTex = ensureSepiaPaperTexture(vg);
-    if (paperTex > 0) {
-      NVGpaint paperPat = nvgImagePattern(vg, 0, 0, 256.0f, 256.0f, 0.0f, paperTex, 0.9f);
-      nvgBeginPath(vg);
-      nvgRect(vg, 0, hudTop, spreadW, spreadH);
-      nvgFillPaint(vg, paperPat);
-      nvgFill(vg);
-    }
-  }
-
-  nvgSave(vg);
   float areaCx = spreadW * 0.5f;
   float areaCy = hudTop + spreadH * 0.5f;
-  nvgTranslate(vg, areaCx + animPanX_, areaCy + animPanY_);
-  nvgScale(vg, animZoom_, animZoom_);
-  nvgTranslate(vg, -spreadW * 0.5f, -spreadH * 0.5f);
 
-  if (turnRunning_ && oldFbo_ && newFbo_) {
-    if (ctx.settings.pageTurnMode == PageTurnMode::Curl) {
-      bool twoP = ctx.settings.twoPageSpread && !isPortrait && (capturedFromPage_ > 0 && capturedToPage_ > 0);
-      float lumCurl = 0.299f * resolvedPageBg.r + 0.587f * resolvedPageBg.g + 0.114f * resolvedPageBg.b;
-      bool darkCurl = isImageBook ? (lumCurl < 128.0f) : theme.isDark;
-      drawPageCurl(vg, spreadW, spreadH, turnElapsed_, ctx.turnNext, twoP,
-                   resolvedPageBg, darkCurl, oldFbo_->image, newFbo_->image);
-    } else if (ctx.settings.pageTurnMode == PageTurnMode::Fade) {
-      float p = Gfx::easeOut(turnElapsed_);
-      NVGpaint pOld = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, oldFbo_->image, 1.0f);
-      nvgBeginPath(vg);
-      nvgRect(vg, 0, 0, spreadW, spreadH);
-      nvgFillPaint(vg, pOld);
-      nvgFill(vg);
-      NVGpaint pNew = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, newFbo_->image, p);
-      nvgBeginPath(vg);
-      nvgRect(vg, 0, 0, spreadW, spreadH);
-      nvgFillPaint(vg, pNew);
-      nvgFill(vg);
-    } else if (ctx.settings.pageTurnMode == PageTurnMode::Slide) {
-      float p = Gfx::cubicBezier(turnElapsed_, 0.22f, 1.0f, 0.36f, 1.0f);
-      float oldOffX = (ctx.turnNext ? -spreadW : spreadW) * p;
-      float newOffX = (ctx.turnNext ? spreadW : -spreadW) * (1.0f - p);
-      NVGpaint pOld = nvgImagePattern(vg, oldOffX, 0, spreadW, spreadH, 0.0f, oldFbo_->image, 1.0f);
-      nvgBeginPath(vg);
-      nvgRect(vg, oldOffX, 0, spreadW, spreadH);
-      nvgFillPaint(vg, pOld);
-      nvgFill(vg);
+  auto drawRotatedOuterAndAreaBg = [&]() {
+    NVGcolor outerBg = Gfx::toNvg(resolvedOuterBg);
+    nvgBeginPath(vg);
+    nvgRect(vg, 0, 0, LOGICAL_W, LOGICAL_H);
+    nvgFillColor(vg, outerBg);
+    nvgFill(vg);
 
-      NVGpaint pNew = nvgImagePattern(vg, newOffX, 0, spreadW, spreadH, 0.0f, newFbo_->image, 1.0f);
-      nvgBeginPath(vg);
-      nvgRect(vg, newOffX, 0, spreadW, spreadH);
-      nvgFillPaint(vg, pNew);
-      nvgFill(vg);
+    nvgSave(vg);
+    nvgTranslate(vg, LOGICAL_W * 0.5f, LOGICAL_H * 0.5f);
+    nvgRotate(vg, animRotationDeg_ * NVG_PI / 180.0f);
+    nvgTranslate(vg, -virtualW * 0.5f, -virtualH * 0.5f);
+    nvgScissor(vg, 0, 0, virtualW, virtualH);
 
-      // Soft seam shadow along entering page boundary
-      float seamAlpha = 0.20f * (1.0f - p);
-      if (seamAlpha > 0.005f) {
-        float seamX = ctx.turnNext ? newOffX : (newOffX + spreadW);
-        float shDir = ctx.turnNext ? -18.0f : 18.0f;
-        NVGpaint seamGrad = nvgLinearGradient(
-            vg, seamX, 0, seamX + shDir, 0,
-            nvgRGBA(0, 0, 0, static_cast<uint8_t>(std::round(seamAlpha * 255.0f))),
-            nvgRGBA(0, 0, 0, 0));
-        nvgBeginPath(vg);
-        nvgRect(vg, std::min(seamX, seamX + shDir), 0, std::fabs(shDir), spreadH);
-        nvgFillPaint(vg, seamGrad);
-        nvgFill(vg);
+    nvgBeginPath(vg);
+    nvgRect(vg, 0, 0, virtualW, virtualH);
+    nvgFillColor(vg, outerBg);
+    nvgFill(vg);
+
+    // Draw split Left / Right edge-extension background across full virtual viewport [0..virtualW, 0..virtualH]
+    // so top/bottom HUD strips & zoomed outer margins match the actual page edges seamlessly!
+    if (isImageBook && ctx.settings.imageBgEdgeMatch && totalP > 0 && !turnRunning_) {
+      float outerRevAlpha = Gfx::easeOut(lateRevealAlpha_);
+      float zSpreadX = areaCx + animPanX_ - (spreadW * 0.5f) * animZoom_;
+      float zSpreadY = areaCy + animPanY_ - (spreadH * 0.5f) * animZoom_;
+      float zSpreadW = spreadW * animZoom_;
+      float zSpreadH = spreadH * animZoom_;
+
+      const BookPage& p1 = ctx.book.pages[curIdx];
+      if (twoUpShowing) {
+        const BookPage& p2 = ctx.book.pages[curIdx + 1];
+        if (isPortrait) {
+          float splitY = zSpreadY + zSpreadH * 0.5f;
+          drawPageEdgeExtensionBg(vg, gfx, p1, 0, 0, virtualW, std::max(1.0f, splitY),
+                                  HAlign::Center, ctx.settings, theme,
+                                  zSpreadY, 0.0f, outerRevAlpha);
+          drawPageEdgeExtensionBg(vg, gfx, p2, 0, splitY, virtualW, std::max(1.0f, virtualH - splitY),
+                                  HAlign::Center, ctx.settings, theme,
+                                  0.0f, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha);
+        } else {
+          float splitX = zSpreadX + zSpreadW * 0.5f;
+          drawPageEdgeExtensionBg(vg, gfx, p1, 0, 0, std::max(1.0f, splitX), virtualH,
+                                  HAlign::FlushRight, ctx.settings, theme,
+                                  zSpreadY, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha);
+          drawPageEdgeExtensionBg(vg, gfx, p2, splitX, 0, std::max(1.0f, virtualW - splitX), virtualH,
+                                  HAlign::FlushLeft, ctx.settings, theme,
+                                  zSpreadY, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha);
+        }
+      } else {
+        float singleW = std::min(780.0f, spreadW) * animZoom_;
+        drawPageEdgeExtensionBg(vg, gfx, p1, 0, 0, virtualW, virtualH,
+                                HAlign::Center, ctx.settings, theme,
+                                zSpreadY, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha, singleW);
       }
     }
-  } else if (curFbo_) {
-    NVGpaint pat = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, curFbo_->image, 1.0f);
-    nvgBeginPath(vg);
-    nvgRect(vg, 0, 0, spreadW, spreadH);
-    nvgFillPaint(vg, pat);
-    nvgFill(vg);
-  }
 
-  // Animated Bookmark Silk Ribbon (top-0 right-5 -> x = spreadW - 20 - 16, w=16, h=32 + 6px triangle notch)
-  if (isBookmarked) {
+    nvgRestore(vg);
+  };
+
+  auto drawBookmarkRibbon = [&]() {
+    if (!isBookmarked) return;
     float rx = spreadW - 20.0f - 16.0f;
     NVGpaint rib = nvgLinearGradient(vg, rx, 0, rx, 32.0f,
                                      nvgRGBA(0xe1, 0x1d, 0x48, 255),
@@ -1154,10 +1106,337 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
     nvgClosePath(vg);
     nvgFillPaint(vg, rib);
     nvgFill(vg);
+  };
+
+  // Decide if 3D Curl needs the 3-step Pass1 -> GLES2 Coons Curl Mesh -> Pass2 pipeline
+  bool useGlCurl = (turnRunning_ && oldFbo_ && newFbo_ && ctx.settings.pageTurnMode == PageTurnMode::Curl);
+  CurlGeometry curlGeo{};
+  if (useGlCurl) {
+    bool twoP = ctx.settings.twoPageSpread && !isPortrait && (capturedFromPage_ > 0 && capturedToPage_ > 0);
+    curlGeo = buildCurlGeometry(spreadW, spreadH, turnElapsed_, ctx.turnNext, twoP);
+    if (curlGeo.p <= 0.002f) {
+      useGlCurl = false;
+    }
   }
 
-  nvgRestore(vg);
-  nvgRestore(vg);
+  // Pass 1: Begin main screen NanoVG frame
+  glViewport(0, 0, gfx.fbWidth(), gfx.fbHeight());
+  nvgBeginFrame(vg, LOGICAL_W, LOGICAL_H, gfx.dpr());
+
+  drawRotatedOuterAndAreaBg();
+
+  nvgSave(vg);
+  nvgTranslate(vg, LOGICAL_W * 0.5f, LOGICAL_H * 0.5f);
+  nvgRotate(vg, animRotationDeg_ * NVG_PI / 180.0f);
+  nvgTranslate(vg, -virtualW * 0.5f, -virtualH * 0.5f);
+  nvgScissor(vg, 0, 0, virtualW, virtualH);
+
+  // BOOK READING AREA (Zoom + Pan inside [0, hudTop, spreadW, spreadH])
+  nvgSave(vg);
+  nvgScissor(vg, 0, hudTop, spreadW, spreadH);
+  if ((!isImageBook || !ctx.settings.imageBgEdgeMatch) && ctx.settings.readerTheme == ReaderTheme::Sepia) {
+    int paperTex = ensureSepiaPaperTexture(vg);
+    if (paperTex > 0) {
+      NVGpaint paperPat = nvgImagePattern(vg, 0, 0, 256.0f, 256.0f, 0.0f, paperTex, 0.9f);
+      nvgBeginPath(vg);
+      nvgRect(vg, 0, hudTop, spreadW, spreadH);
+      nvgFillPaint(vg, paperPat);
+      nvgFill(vg);
+    }
+  }
+
+  nvgSave(vg);
+  nvgTranslate(vg, areaCx + animPanX_, areaCy + animPanY_);
+  nvgScale(vg, animZoom_, animZoom_);
+  nvgTranslate(vg, -spreadW * 0.5f, -spreadH * 0.5f);
+
+  if (useGlCurl) {
+    bool twoP = ctx.settings.twoPageSpread && !isPortrait && (capturedFromPage_ > 0 && capturedToPage_ > 0);
+    float lumCurl = 0.299f * resolvedOuterBg.r + 0.587f * resolvedOuterBg.g + 0.114f * resolvedOuterBg.b;
+    bool darkCurl = isImageBook ? (lumCurl < 128.0f) : theme.isDark;
+
+    // 1. Base Layer: OLD page snapshot
+    {
+      NVGpaint pat = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, oldFbo_->image, 1.0f);
+      nvgBeginPath(vg);
+      nvgRect(vg, 0, 0, spreadW, spreadH);
+      nvgFillPaint(vg, pat);
+      nvgFill(vg);
+    }
+
+    // 2. Uncovered NEW page behind fold crease + crease reveal shadow
+    {
+      nvgSave(vg);
+      nvgBeginPath(vg);
+      if (ctx.turnNext) {
+        nvgMoveTo(vg, curlGeo.fTop.x, 0.0f);
+        nvgLineTo(vg, spreadW, 0.0f);
+        nvgLineTo(vg, spreadW, spreadH);
+        nvgLineTo(vg, curlGeo.fBot.x, spreadH);
+        nvgQuadTo(vg, curlGeo.foldCtrl.x, curlGeo.foldMidY, curlGeo.fTop.x, 0.0f);
+      } else {
+        nvgMoveTo(vg, 0.0f, 0.0f);
+        nvgLineTo(vg, curlGeo.fTop.x, 0.0f);
+        nvgQuadTo(vg, curlGeo.foldCtrl.x, curlGeo.foldMidY, curlGeo.fBot.x, spreadH);
+        nvgLineTo(vg, 0.0f, spreadH);
+      }
+      nvgClosePath(vg);
+      NVGpaint pat = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, newFbo_->image, 1.0f);
+      nvgFillPaint(vg, pat);
+      nvgFill(vg);
+
+      if (curlGeo.sheenFade > 0.01f) {
+        float fxAvg = (curlGeo.fTop.x + curlGeo.fBot.x) * 0.5f;
+        float sSpan = ctx.turnNext ? 42.0f : -42.0f;
+        NVGcolor c0 = darkCurl
+                          ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.26f * curlGeo.sheenFade))
+                          : nvgRGBA(40, 28, 12, static_cast<uint8_t>(255 * 0.11f * curlGeo.sheenFade));
+        NVGpaint revShadow = nvgLinearGradient(vg, fxAvg - (ctx.turnNext ? 4.0f : -4.0f), spreadH * 0.5f,
+                                               fxAvg + sSpan, spreadH * 0.5f, c0, nvgRGBA(0, 0, 0, 0));
+        nvgFillPaint(vg, revShadow);
+        nvgFill(vg);
+      }
+      nvgRestore(vg);
+    }
+
+    // 3. Soft airborne drop shadow onto old page beneath lifted flap
+    if (curlGeo.singleFade > 0.01f && curlGeo.sheenFade > 0.01f) {
+      float shadowDx = ctx.turnNext ? -1.0f : 1.0f;
+      nvgSave(vg);
+      nvgBeginPath(vg);
+      nvgMoveTo(vg, curlGeo.fTop.x, curlGeo.fTop.y);
+      nvgQuadTo(vg, curlGeo.topArchCtrl.x + shadowDx * 10.0f, curlGeo.topArchCtrl.y + 6.0f,
+                curlGeo.tTop.x + shadowDx * 14.0f, curlGeo.tTop.y + 10.0f);
+      nvgQuadTo(vg, curlGeo.outerCtrl.x + shadowDx * 18.0f, curlGeo.outerCtrl.y + 12.0f,
+                curlGeo.tBot.x + shadowDx * 14.0f, curlGeo.tBot.y + 12.0f);
+      nvgQuadTo(vg, curlGeo.botArchCtrl.x + shadowDx * 10.0f, curlGeo.botArchCtrl.y + 6.0f,
+                curlGeo.fBot.x, curlGeo.fBot.y);
+      nvgQuadTo(vg, curlGeo.foldCtrl.x, curlGeo.foldMidY, curlGeo.fTop.x, curlGeo.fTop.y);
+      nvgClosePath(vg);
+
+      float tipMidX = (curlGeo.tTop.x + curlGeo.tBot.x) * 0.5f;
+      float tipMidY = (curlGeo.tTop.y + curlGeo.tBot.y) * 0.5f;
+      NVGcolor endCol = darkCurl
+                            ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.30f * curlGeo.sheenFade * curlGeo.singleFade))
+                            : nvgRGBA(30, 20, 10, static_cast<uint8_t>(255 * 0.12f * curlGeo.sheenFade * curlGeo.singleFade));
+      NVGpaint dropGrad = nvgLinearGradient(vg, tipMidX + shadowDx * 18.0f, tipMidY + 10.0f,
+                                            curlGeo.foldCtrl.x, curlGeo.foldMidY, nvgRGBA(0, 0, 0, 0), endCol);
+      nvgFillPaint(vg, dropGrad);
+      nvgFill(vg);
+      nvgRestore(vg);
+    }
+
+    nvgRestore(vg);
+    nvgRestore(vg);
+    nvgRestore(vg);
+    nvgEndFrame(vg);
+
+    // Step 4A: GLES2 Coons-patch curved turning sheet mesh (zero vertical strips, zero gaps!)
+    if (curlGeo.singleFade > 0.01f) {
+      constexpr int S_STEPS = 24;
+      constexpr int V_STEPS = 8;
+      std::vector<Gfx::CurlMeshVertex> verts;
+      std::vector<uint16_t> indices;
+      verts.reserve((S_STEPS + 1) * (V_STEPS + 1));
+      indices.reserve(S_STEPS * V_STEPS * 6);
+
+      for (int vi = 0; vi <= V_STEPS; ++vi) {
+        float v = static_cast<float>(vi) / V_STEPS;
+        float vTex = 1.0f - v; // FBO is NVG_IMAGE_FLIPY: y=0 -> v=1, y=h -> v=0
+        for (int si = 0; si <= S_STEPS; ++si) {
+          float s = static_cast<float>(si) / S_STEPS;
+          Vec2 pos = coonsPt(curlGeo.fTop, curlGeo.topArchCtrl, curlGeo.tTop,
+                             curlGeo.fBot, curlGeo.botArchCtrl, curlGeo.tBot,
+                             curlGeo.foldCtrl, curlGeo.outerCtrl, s, v);
+          float uTex = twoP
+                           ? (ctx.turnNext ? 0.5f * (1.0f - s) : 0.5f + 0.5f * s)
+                           : (ctx.turnNext ? (1.0f - s) : s);
+          verts.push_back({pos.x, pos.y, uTex, vTex});
+        }
+      }
+
+      const int stride = S_STEPS + 1;
+      for (int vi = 0; vi < V_STEPS; ++vi) {
+        for (int si = 0; si < S_STEPS; ++si) {
+          uint16_t i00 = static_cast<uint16_t>(vi * stride + si);
+          uint16_t i10 = static_cast<uint16_t>(i00 + 1);
+          uint16_t i01 = static_cast<uint16_t>((vi + 1) * stride + si);
+          uint16_t i11 = static_cast<uint16_t>(i01 + 1);
+          indices.push_back(i00);
+          indices.push_back(i10);
+          indices.push_back(i11);
+          indices.push_back(i00);
+          indices.push_back(i11);
+          indices.push_back(i01);
+        }
+      }
+
+      GLuint sheetTex = twoP ? newFbo_->texture : oldFbo_->texture;
+      float texAlpha = twoP ? std::min(1.0f, 0.25f + curlGeo.p * 0.75f) : 0.09f;
+      gfx.drawCurlMesh2D(sheetTex,
+                         verts.data(),
+                         indices.data(),
+                         static_cast<int>(indices.size()),
+                         spreadW, spreadH,
+                         virtualW, virtualH,
+                         areaCx + animPanX_, areaCy + animPanY_,
+                         animZoom_, animRotationDeg_,
+                         hudTop, hudTop + spreadH,
+                         theme.curlBack,
+                         texAlpha, curlGeo.singleFade);
+    }
+
+    // Pass 2: Resume NanoVG inside same rotated & zoomed context for cylindrical sheen, edge stroke & UI overlays
+    glViewport(0, 0, gfx.fbWidth(), gfx.fbHeight());
+    nvgBeginFrame(vg, LOGICAL_W, LOGICAL_H, gfx.dpr());
+
+    nvgSave(vg);
+    nvgTranslate(vg, LOGICAL_W * 0.5f, LOGICAL_H * 0.5f);
+    nvgRotate(vg, animRotationDeg_ * NVG_PI / 180.0f);
+    nvgTranslate(vg, -virtualW * 0.5f, -virtualH * 0.5f);
+    nvgScissor(vg, 0, 0, virtualW, virtualH);
+
+    nvgSave(vg);
+    nvgScissor(vg, 0, hudTop, spreadW, spreadH);
+    nvgSave(vg);
+    nvgTranslate(vg, areaCx + animPanX_, areaCy + animPanY_);
+    nvgScale(vg, animZoom_, animZoom_);
+    nvgTranslate(vg, -spreadW * 0.5f, -spreadH * 0.5f);
+
+    if (curlGeo.singleFade > 0.01f && curlGeo.sheenFade > 0.01f) {
+      auto traceSheet = [&]() {
+        nvgBeginPath(vg);
+        nvgMoveTo(vg, curlGeo.fTop.x, curlGeo.fTop.y);
+        nvgQuadTo(vg, curlGeo.topArchCtrl.x, curlGeo.topArchCtrl.y, curlGeo.tTop.x, curlGeo.tTop.y);
+        nvgQuadTo(vg, curlGeo.outerCtrl.x, curlGeo.outerCtrl.y, curlGeo.tBot.x, curlGeo.tBot.y);
+        nvgQuadTo(vg, curlGeo.botArchCtrl.x, curlGeo.botArchCtrl.y, curlGeo.fBot.x, curlGeo.fBot.y);
+        nvgQuadTo(vg, curlGeo.foldCtrl.x, curlGeo.foldMidY, curlGeo.fTop.x, curlGeo.fTop.y);
+        nvgClosePath(vg);
+      };
+
+      float tipMidX = (curlGeo.tTop.x + curlGeo.tBot.x) * 0.5f;
+      float tipMidY = (curlGeo.tTop.y + curlGeo.tBot.y) * 0.5f;
+      NVGcolor hi = darkCurl
+                        ? nvgRGBA(255, 255, 255, static_cast<uint8_t>(255 * 0.12f * curlGeo.sheenFade * curlGeo.singleFade * 0.78f))
+                        : nvgRGBA(255, 255, 255, static_cast<uint8_t>(255 * 0.36f * curlGeo.sheenFade * curlGeo.singleFade * 0.78f));
+      NVGcolor sh = darkCurl
+                        ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.28f * curlGeo.sheenFade * curlGeo.singleFade * 0.78f))
+                        : nvgRGBA(60, 42, 20, static_cast<uint8_t>(255 * 0.12f * curlGeo.sheenFade * curlGeo.singleFade * 0.78f));
+      float midX = tipMidX + (curlGeo.foldCtrl.x - tipMidX) * 0.38f;
+      float midY = tipMidY + (curlGeo.foldMidY - tipMidY) * 0.38f;
+      traceSheet();
+      NVGpaint highlightGrad = nvgLinearGradient(vg, tipMidX, tipMidY, midX, midY,
+                                                 nvgRGBA(255, 255, 255, 0), hi);
+      nvgFillPaint(vg, highlightGrad);
+      nvgFill(vg);
+
+      float midX2 = tipMidX + (curlGeo.foldCtrl.x - tipMidX) * 0.76f;
+      float midY2 = tipMidY + (curlGeo.foldMidY - tipMidY) * 0.76f;
+      traceSheet();
+      NVGpaint bendGrad = nvgLinearGradient(vg, midX2, midY2, curlGeo.foldCtrl.x, curlGeo.foldMidY,
+                                            nvgRGBA(0, 0, 0, 0), sh);
+      nvgFillPaint(vg, bendGrad);
+      nvgFill(vg);
+
+      // Delicate paper edge stroke
+      traceSheet();
+      nvgStrokeColor(vg, darkCurl
+                             ? nvgRGBA(255, 255, 255, static_cast<uint8_t>(255 * 0.14f * curlGeo.sheenFade * curlGeo.singleFade * 0.85f))
+                             : nvgRGBA(110, 85, 55, static_cast<uint8_t>(255 * 0.16f * curlGeo.sheenFade * curlGeo.singleFade * 0.85f)));
+      nvgStrokeWidth(vg, 0.9f);
+      nvgStroke(vg);
+
+      if (twoP) {
+        NVGcolor cMid = darkCurl
+                            ? nvgRGBA(0, 0, 0, static_cast<uint8_t>(255 * 0.28f * curlGeo.sheenFade * 0.8f))
+                            : nvgRGBA(60, 42, 20, static_cast<uint8_t>(255 * 0.11f * curlGeo.sheenFade * 0.8f));
+        NVGpaint gL = nvgLinearGradient(vg, spreadW * 0.5f - 12.0f, 0, spreadW * 0.5f, 0, nvgRGBA(0, 0, 0, 0), cMid);
+        nvgBeginPath(vg);
+        nvgRect(vg, spreadW * 0.5f - 12.0f, 0, 12.0f, spreadH);
+        nvgFillPaint(vg, gL);
+        nvgFill(vg);
+
+        NVGpaint gR = nvgLinearGradient(vg, spreadW * 0.5f, 0, spreadW * 0.5f + 12.0f, 0, cMid, nvgRGBA(0, 0, 0, 0));
+        nvgBeginPath(vg);
+        nvgRect(vg, spreadW * 0.5f, 0, 12.0f, spreadH);
+        nvgFillPaint(vg, gR);
+        nvgFill(vg);
+      }
+    }
+
+    drawBookmarkRibbon();
+    nvgRestore(vg);
+    nvgRestore(vg);
+  } else {
+    if (turnRunning_ && oldFbo_ && newFbo_) {
+      if (ctx.settings.pageTurnMode == PageTurnMode::Curl) {
+        // Early frame (p <= 0.002f): draw base old page
+        NVGpaint pat = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, oldFbo_->image, 1.0f);
+        nvgBeginPath(vg);
+        nvgRect(vg, 0, 0, spreadW, spreadH);
+        nvgFillPaint(vg, pat);
+        nvgFill(vg);
+      } else if (ctx.settings.pageTurnMode == PageTurnMode::Fade) {
+        float p = Gfx::easeOut(turnElapsed_);
+        NVGpaint pOld = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, oldFbo_->image, 1.0f);
+        nvgBeginPath(vg);
+        nvgRect(vg, 0, 0, spreadW, spreadH);
+        nvgFillPaint(vg, pOld);
+        nvgFill(vg);
+        NVGpaint pNew = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, newFbo_->image, p);
+        nvgBeginPath(vg);
+        nvgRect(vg, 0, 0, spreadW, spreadH);
+        nvgFillPaint(vg, pNew);
+        nvgFill(vg);
+      } else if (ctx.settings.pageTurnMode == PageTurnMode::Slide) {
+        float p = Gfx::cubicBezier(turnElapsed_, 0.22f, 1.0f, 0.36f, 1.0f);
+        float oldOffX = (ctx.turnNext ? -spreadW : spreadW) * p;
+        float newOffX = (ctx.turnNext ? spreadW : -spreadW) * (1.0f - p);
+        NVGpaint pOld = nvgImagePattern(vg, oldOffX, 0, spreadW, spreadH, 0.0f, oldFbo_->image, 1.0f);
+        nvgBeginPath(vg);
+        nvgRect(vg, oldOffX, 0, spreadW, spreadH);
+        nvgFillPaint(vg, pOld);
+        nvgFill(vg);
+
+        NVGpaint pNew = nvgImagePattern(vg, newOffX, 0, spreadW, spreadH, 0.0f, newFbo_->image, 1.0f);
+        nvgBeginPath(vg);
+        nvgRect(vg, newOffX, 0, spreadW, spreadH);
+        nvgFillPaint(vg, pNew);
+        nvgFill(vg);
+
+        float seamAlpha = 0.20f * (1.0f - p);
+        if (seamAlpha > 0.005f) {
+          float seamX = ctx.turnNext ? newOffX : (newOffX + spreadW);
+          float shDir = ctx.turnNext ? -18.0f : 18.0f;
+          NVGpaint seamGrad = nvgLinearGradient(
+              vg, seamX, 0, seamX + shDir, 0,
+              nvgRGBA(0, 0, 0, static_cast<uint8_t>(std::round(seamAlpha * 255.0f))),
+              nvgRGBA(0, 0, 0, 0));
+          nvgBeginPath(vg);
+          nvgRect(vg, std::min(seamX, seamX + shDir), 0, std::fabs(shDir), spreadH);
+          nvgFillPaint(vg, seamGrad);
+          nvgFill(vg);
+        }
+      }
+    } else if (curFbo_) {
+      float revAlpha = Gfx::easeOut(lateRevealAlpha_);
+      if (revAlpha < 0.995f) {
+        nvgBeginPath(vg);
+        nvgRect(vg, 0, 0, spreadW, spreadH);
+        nvgFillColor(vg, Gfx::toNvg(theme.pageBg));
+        nvgFill(vg);
+      }
+      NVGpaint pat = nvgImagePattern(vg, 0, 0, spreadW, spreadH, 0.0f, curFbo_->image, revAlpha);
+      nvgBeginPath(vg);
+      nvgRect(vg, 0, 0, spreadW, spreadH);
+      nvgFillPaint(vg, pat);
+      nvgFill(vg);
+    }
+
+    drawBookmarkRibbon();
+    nvgRestore(vg);
+    nvgRestore(vg);
+  }
 
   // TOP & BOTTOM HUD BARS (slide vertically with hudSlide_)
   if (hudSlide_ > 0.01f) {

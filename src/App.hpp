@@ -9,6 +9,7 @@
 #include "Types.hpp"
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -42,6 +43,7 @@ public:
   bool shouldRenderFrame() const { return frameDirty_ || needsContinuousRender(); }
   int recommendedWaitMs() const;
   void markNeedsRender(float burstSec = 0.25f);
+  void setWorkerWakeCallback(std::function<void()> cb);
 
 private:
   BookItem* findBookById(const std::string& id);
@@ -189,6 +191,7 @@ private:
   float interactionBurstSec_ = 0.5f;
   bool burstArmed_ = false;
   bool toastArmed_ = false;
+  std::function<void()> wakeCallback_;
 };
 
 } // namespace cozy

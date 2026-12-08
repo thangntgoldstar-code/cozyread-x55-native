@@ -78,6 +78,7 @@ public:
   int getImageHandle(const std::string& key);
   bool getImageSize(const std::string& key, int& outW, int& outH);
   bool getImageEdgeColor(const std::string& key, ColorRGBA& outColor) const;
+  bool getImageEdgeProfile(const std::string& key, PageEdgeProfile& outProfile) const;
 
   // Ensure FBO cover texture exists for a book; returns GL texture ID (0 if failed)
   GLuint ensureBookCoverTexture(const BookItem& book);
@@ -103,6 +104,30 @@ public:
                           float srcU1 = 1.0f,
                           float srcV1 = 1.0f,
                           float alpha = 1.0f);
+
+  struct CurlMeshVertex {
+    float x = 0.0f;
+    float y = 0.0f;
+    float u = 0.0f;
+    float v = 0.0f;
+  };
+  void drawCurlMesh2D(GLuint tex,
+                      const CurlMeshVertex* verts,
+                      const uint16_t* indices,
+                      int indexCount,
+                      float spreadW,
+                      float spreadH,
+                      float virtualW,
+                      float virtualH,
+                      float areaCenterX,
+                      float areaCenterY,
+                      float zoom,
+                      float rotDeg,
+                      float clipTop,
+                      float clipBot,
+                      ColorRGBA sheetColor,
+                      float texAlpha,
+                      float globalAlpha);
 
   // Global UI brightness & tone adjustment (does not affect book covers)
   void setUiDisplayAdjust(int brightness, int tone);
@@ -147,6 +172,7 @@ private:
     uint64_t lastUsedTick = 0;
     ColorRGBA edgeColor{0x12, 0x16, 0x20, 255};
     bool hasEdgeColor = false;
+    PageEdgeProfile edgeProfile;
   };
 
   struct CachedCoverFbo {
@@ -198,6 +224,8 @@ private:
   GLuint quadUvLoc_ = 0;
   GLuint quadTexLoc_ = 0;
   GLuint quadAlphaLoc_ = 0;
+
+  GLuint curlProg_ = 0;
 
   std::unordered_map<std::string, CachedImage> images_;
   std::unordered_map<std::string, CachedCoverFbo> coverFbos_;

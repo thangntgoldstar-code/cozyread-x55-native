@@ -212,6 +212,15 @@ int main(int argc, char** argv) {
     app.setDisplayRefreshHz(60);
   }
 
+  uint32_t wakeEventType = SDL_RegisterEvents(1);
+  app.setWorkerWakeCallback([wakeEventType]() {
+    if (wakeEventType != static_cast<uint32_t>(-1)) {
+      SDL_Event wakeEv{};
+      wakeEv.type = wakeEventType;
+      SDL_PushEvent(&wakeEv);
+    }
+  });
+
   bool l2TrigDown = false;
   bool r2TrigDown = false;
   cozy::HandheldButton heldDpad = cozy::HandheldButton::COUNT;
@@ -249,6 +258,10 @@ int main(int argc, char** argv) {
 
     while (hasQueuedEv || SDL_PollEvent(&ev)) {
       hasQueuedEv = false;
+      if (ev.type == wakeEventType) {
+        app.markNeedsRender(0.05f);
+        continue;
+      }
       switch (ev.type) {
         case SDL_QUIT:
           running = false;
@@ -493,6 +506,7 @@ int main(int argc, char** argv) {
     }
   }
 
+  app.setWorkerWakeCallback(nullptr);
   app.shutdown();
   for (auto& kv : controllers) SDL_GameControllerClose(kv.second);
   for (auto& kv : rawJoysticks) SDL_JoystickClose(kv.second);

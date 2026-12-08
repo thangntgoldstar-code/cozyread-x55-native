@@ -4,6 +4,7 @@
 #include "Gfx.hpp"
 #include "Types.hpp"
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace cozy {
@@ -37,12 +38,33 @@ public:
 
   void shutdown(Gfx& gfx);
   void invalidateSpreadCache();
-  void update(float dt, const ReaderRenderContext& ctx);
+  void update(float dt, const Gfx& gfx, const ReaderRenderContext& ctx);
   void render(Gfx& gfx, BookStore& store, const ReaderRenderContext& ctx);
   bool isAnimating() const { return isActiveAnim_; }
 
 private:
   enum class HAlign { Center = 0, FlushRight, FlushLeft };
+
+  struct EdgeTexEntry {
+    int nvgImg = 0;
+    uint64_t tick = 0;
+  };
+
+  int ensureEdgeFieldTex(NVGcontext* vg, const std::string& key, const PageEdgeProfile& prof);
+  void drawPageEdgeExtensionBg(NVGcontext* vg,
+                               Gfx& gfx,
+                               const BookPage& page,
+                               float rx,
+                               float ry,
+                               float rw,
+                               float rh,
+                               HAlign hAlign,
+                               const AppSettings& settings,
+                               const ThemePalette& theme,
+                               float padTop,
+                               float padBot,
+                               float alpha = 1.0f,
+                               float layoutWOverride = -1.0f);
 
   void renderSinglePage(NVGcontext* vg,
                         Gfx& gfx,
@@ -78,17 +100,6 @@ private:
                          bool showHud,
                          bool isImageBook);
 
-  void drawPageCurl(NVGcontext* vg,
-                    float w,
-                    float h,
-                    float rawT,
-                    bool turnNext,
-                    bool twoPageSpread,
-                    const ColorRGBA& sheetColor,
-                    bool darkMode,
-                    int oldImg,
-                    int newImg);
-
   ColorRGBA computeTargetImageBg(const Gfx& gfx,
                                  const BookItem& book,
                                  int pageIdx,
@@ -103,6 +114,8 @@ private:
   int curFboW_ = 0, curFboH_ = 0;
   std::string curCacheSig_;
   int sepiaPaperImg_ = 0;
+  std::unordered_map<std::string, EdgeTexEntry> edgeTexCache_;
+  uint64_t edgeTexTick_ = 1;
 
   NVGLUframebuffer* oldFbo_ = nullptr;
   int oldFboW_ = 0, oldFboH_ = 0;
@@ -116,6 +129,9 @@ private:
   bool turnNeedsCapture_ = false;
   int capturedFromPage_ = 0;
   int capturedToPage_ = 0;
+
+  float lateRevealAlpha_ = 1.0f;
+  bool wasWaitingCurImg_ = false;
 
   float animRotationDeg_ = 0.0f;
   float hudSlide_ = 0.0f; // 0 hidden, 1 visible

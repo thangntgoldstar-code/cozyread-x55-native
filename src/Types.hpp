@@ -97,6 +97,16 @@ struct ColorRGBA {
   uint8_t a = 255;
 };
 
+struct PageEdgeProfile {
+  static constexpr int kSegs = 10;
+  ColorRGBA top[kSegs]{};
+  ColorRGBA bottom[kSegs]{};
+  ColorRGBA left[kSegs]{};
+  ColorRGBA right[kSegs]{};
+  ColorRGBA avg{0x12, 0x16, 0x20, 255};
+  bool valid = false;
+};
+
 struct ThemePalette {
   const char* id;
   const char* name;

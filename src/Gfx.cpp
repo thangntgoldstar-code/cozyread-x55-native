@@ -248,6 +248,55 @@ void main() {
 }
 )GLSL";
 
+const char* CURL_VERT_SRC = R"GLSL(
+attribute vec2 aPos;
+attribute vec2 aUV;
+uniform vec2 uLogicalSize;
+uniform vec2 uVirtualSize;
+uniform vec2 uSpreadSize;
+uniform vec2 uAreaCenter;
+uniform float uZoom;
+uniform float uRotRad;
+varying vec2 vUV;
+varying vec2 vVirtualPos;
+
+void main() {
+  vec2 vp = uAreaCenter + (aPos - uSpreadSize * 0.5) * uZoom;
+  vVirtualPos = vp;
+  vec2 c = vp - uVirtualSize * 0.5;
+  float cr = cos(uRotRad);
+  float sr = sin(uRotRad);
+  vec2 scr = uLogicalSize * 0.5 + vec2(c.x * cr - c.y * sr, c.x * sr + c.y * cr);
+  gl_Position = vec4(scr.x / (uLogicalSize.x * 0.5) - 1.0,
+                     1.0 - scr.y / (uLogicalSize.y * 0.5),
+                     0.0, 1.0);
+  vUV = aUV;
+}
+)GLSL";
+
+const char* CURL_FRAG_SRC = R"GLSL(
+precision highp float;
+uniform sampler2D uTex;
+uniform vec2 uVirtualSize;
+uniform vec2 uClipY;
+uniform vec3 uSheetColor;
+uniform float uTexAlpha;
+uniform float uAlpha;
+varying vec2 vUV;
+varying vec2 vVirtualPos;
+
+void main() {
+  if (vVirtualPos.x < -0.5 || vVirtualPos.x > uVirtualSize.x + 0.5 ||
+      vVirtualPos.y < uClipY.x - 0.5 || vVirtualPos.y > uClipY.y + 0.5) {
+    discard;
+  }
+  vec4 c = texture2D(uTex, clamp(vUV, vec2(0.0005), vec2(0.9995)));
+  vec3 texRgb = (c.a > 0.001) ? (c.rgb / c.a) : uSheetColor;
+  vec3 outRgb = mix(uSheetColor, texRgb, clamp(uTexAlpha * c.a, 0.0, 1.0));
+  gl_FragColor = vec4(outRgb, uAlpha);
+}
+)GLSL";
+
 GLuint compileShader(GLenum type, const char* src) {
   GLuint sh = glCreateShader(type);
   glShaderSource(sh, 1, &src, nullptr);
@@ -323,6 +372,7 @@ void Gfx::shutdown() {
   if (cardProg_) { glDeleteProgram(cardProg_); cardProg_ = 0; }
   if (glowProg_) { glDeleteProgram(glowProg_); glowProg_ = 0; }
   if (quadProg_) { glDeleteProgram(quadProg_); quadProg_ = 0; }
+  if (curlProg_) { glDeleteProgram(curlProg_); curlProg_ = 0; }
 
   if (vg_) {
     nvgDeleteGLES2(vg_);
@@ -377,7 +427,8 @@ bool Gfx::initShaders() {
   cardProg_ = linkProgram(CARD_VERT_SRC, CARD_FRAG_SRC);
   glowProg_ = linkProgram(GLOW_VERT_SRC, GLOW_FRAG_SRC);
   quadProg_ = linkProgram(QUAD_VERT_SRC, QUAD_FRAG_SRC);
-  return cardProg_ && glowProg_ && quadProg_;
+  curlProg_ = linkProgram(CURL_VERT_SRC, CURL_FRAG_SRC);
+  return cardProg_ && glowProg_ && quadProg_ && curlProg_;
 }
 
 void Gfx::uploadDecodedImage(const DecodedImage& img) {
@@ -426,6 +477,7 @@ void Gfx::uploadDecodedImage(const DecodedImage& img) {
     ci.lastUsedTick = ++tick_;
     ci.edgeColor = img.edgeColor;
     ci.hasEdgeColor = img.hasEdgeColor;
+    ci.edgeProfile = img.edgeProfile;
     images_[img.key] = ci;
     if (isIncomingThumb) {
       invalidateBookCover(img.key.substr(6));
@@ -473,6 +525,13 @@ bool Gfx::getImageEdgeColor(const std::string& key, ColorRGBA& outColor) const {
   auto it = images_.find(key);
   if (it == images_.end() || !it->second.hasEdgeColor) return false;
   outColor = it->second.edgeColor;
+  return true;
+}
+
+bool Gfx::getImageEdgeProfile(const std::string& key, PageEdgeProfile& outProfile) const {
+  auto it = images_.find(key);
+  if (it == images_.end() || !it->second.edgeProfile.valid) return false;
+  outProfile = it->second.edgeProfile;
   return true;
 }
 
@@ -945,6 +1004,67 @@ void Gfx::drawTexturedQuad2D(GLuint tex,
   glVertexAttribPointer(uvLoc, 2, GL_FLOAT, GL_FALSE, 0, uvs);
   glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, indices);
   glDisableVertexAttribArray(pLoc);
+  glDisableVertexAttribArray(uvLoc);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glUseProgram(0);
+}
+
+void Gfx::drawCurlMesh2D(GLuint tex,
+                         const CurlMeshVertex* verts,
+                         const uint16_t* indices,
+                         int indexCount,
+                         float spreadW,
+                         float spreadH,
+                         float virtualW,
+                         float virtualH,
+                         float areaCenterX,
+                         float areaCenterY,
+                         float zoom,
+                         float rotDeg,
+                         float clipTop,
+                         float clipBot,
+                         ColorRGBA sheetColor,
+                         float texAlpha,
+                         float globalAlpha) {
+  if (!curlProg_ || !tex || !verts || !indices || indexCount <= 0 || globalAlpha <= 0.002f) return;
+
+  glViewport(0, 0, fbWidth_, fbHeight_);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_STENCIL_TEST);
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_CULL_FACE);
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+
+  glUseProgram(curlProg_);
+  glUniform2f(glGetUniformLocation(curlProg_, "uLogicalSize"), LOGICAL_W, LOGICAL_H);
+  glUniform2f(glGetUniformLocation(curlProg_, "uVirtualSize"), virtualW, virtualH);
+  glUniform2f(glGetUniformLocation(curlProg_, "uSpreadSize"), spreadW, spreadH);
+  glUniform2f(glGetUniformLocation(curlProg_, "uAreaCenter"), areaCenterX, areaCenterY);
+  glUniform1f(glGetUniformLocation(curlProg_, "uZoom"), zoom);
+  glUniform1f(glGetUniformLocation(curlProg_, "uRotRad"), rotDeg * (NVG_PI / 180.0f));
+  glUniform2f(glGetUniformLocation(curlProg_, "uClipY"), clipTop, clipBot);
+  glUniform3f(glGetUniformLocation(curlProg_, "uSheetColor"),
+              sheetColor.r / 255.0f, sheetColor.g / 255.0f, sheetColor.b / 255.0f);
+  glUniform1f(glGetUniformLocation(curlProg_, "uTexAlpha"), texAlpha);
+  glUniform1f(glGetUniformLocation(curlProg_, "uAlpha"), globalAlpha);
+
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glUniform1i(glGetUniformLocation(curlProg_, "uTex"), 0);
+
+  GLint posLoc = glGetAttribLocation(curlProg_, "aPos");
+  GLint uvLoc = glGetAttribLocation(curlProg_, "aUV");
+  glEnableVertexAttribArray(posLoc);
+  glEnableVertexAttribArray(uvLoc);
+  glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, sizeof(CurlMeshVertex), &verts[0].x);
+  glVertexAttribPointer(uvLoc, 2, GL_FLOAT, GL_FALSE, sizeof(CurlMeshVertex), &verts[0].u);
+  glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_SHORT, indices);
+
+  glDisableVertexAttribArray(posLoc);
   glDisableVertexAttribArray(uvLoc);
   glBindTexture(GL_TEXTURE_2D, 0);
   glUseProgram(0);
