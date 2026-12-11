@@ -63,7 +63,8 @@ enum class IconId {
   MessageCircle,
   RefreshCw,
   User,
-  Activity
+  Activity,
+  Crop
 };
 
 // Draws exact 24x24 Lucide vector icon scaled to `size` at top-left (x, y)

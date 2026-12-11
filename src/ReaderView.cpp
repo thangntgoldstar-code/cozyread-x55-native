@@ -160,6 +160,10 @@ void computeImageDestRect(int iw, int ih,
   outDy = y + (h - outDh) * 0.5f;
 }
 
+bool isSmartCropAllowed(const BookItem& book) {
+  return book.format == BookFormat::PDF || book.format == BookFormat::CBZ;
+}
+
 } // namespace
 
 ReaderView::~ReaderView() {
@@ -249,23 +253,29 @@ void ReaderView::drawPageEdgeExtensionBg(NVGcontext* vg,
                                          float padTop,
                                          float padBot,
                                          float alpha,
-                                         float layoutWOverride) {
+                                         float layoutWOverride,
+                                         bool useAutoCrop) {
   if (rw <= 0.5f || rh <= 0.5f || alpha <= 0.005f) return;
 
   bool drewEdge = false;
   if (settings.imageBgEdgeMatch && page.isImagePage && !page.imageKey.empty()) {
     PageEdgeProfile prof;
     int iw = 1, ih = 1;
-    if (gfx.getImageEdgeProfile(page.imageKey, prof) &&
+    PageCropBox crop;
+    bool cropValid = useAutoCrop && gfx.getImageCropBox(page.imageKey, crop) && crop.valid;
+    if (gfx.getImageEdgeProfile(page.imageKey, prof, cropValid) &&
         gfx.getImageSize(page.imageKey, iw, ih)) {
-      int edgeTex = ensureEdgeFieldTex(vg, page.imageKey, prof);
+      std::string edgeKey = cropValid ? (page.imageKey + "#crop") : page.imageKey;
+      int edgeTex = ensureEdgeFieldTex(vg, edgeKey, prof);
       if (edgeTex > 0) {
+        int effW = cropValid ? std::max(1, static_cast<int>(std::round(iw * (crop.x1 - crop.x0)))) : iw;
+        int effH = cropValid ? std::max(1, static_cast<int>(std::round(ih * (crop.y1 - crop.y0)))) : ih;
         float innerY = ry + padTop;
         float innerH = std::max(1.0f, rh - padTop - padBot);
         float slotW = (layoutWOverride > 0.0f) ? std::min(rw, layoutWOverride) : rw;
         float slotX = (layoutWOverride > 0.0f) ? (rx + (rw - slotW) * 0.5f) : rx;
         float dx = slotX, dy = innerY, dw = slotW, dh = innerH;
-        computeImageDestRect(iw, ih, slotX, innerY, slotW, innerH,
+        computeImageDestRect(effW, effH, slotX, innerY, slotW, innerH,
                              hAlign == HAlign::FlushLeft,
                              hAlign == HAlign::FlushRight,
                              dx, dy, dw, dh);
@@ -595,10 +605,11 @@ ColorRGBA ReaderView::computeTargetImageBg(const Gfx& gfx,
   bool twoUp = settings.twoPageSpread && safeIdx > 0 && (safeIdx + 1 < totalP);
 
   ColorRGBA c1{}, c2{};
-  bool ok1 = p1.isImagePage && !p1.imageKey.empty() && gfx.getImageEdgeColor(p1.imageKey, c1);
+  bool useCrop = settings.smartAutoCrop && isSmartCropAllowed(book);
+  bool ok1 = p1.isImagePage && !p1.imageKey.empty() && gfx.getImageEdgeColor(p1.imageKey, c1, useCrop);
   bool ok2 = twoUp && book.pages[safeIdx + 1].isImagePage &&
              !book.pages[safeIdx + 1].imageKey.empty() &&
-             gfx.getImageEdgeColor(book.pages[safeIdx + 1].imageKey, c2);
+             gfx.getImageEdgeColor(book.pages[safeIdx + 1].imageKey, c2, useCrop);
 
   if (ok1 && ok2) {
     outEdgeFound = true;
@@ -643,11 +654,14 @@ void ReaderView::renderSinglePage(NVGcontext* vg,
 
   if (page.isImagePage || !page.imageKey.empty()) {
     bool isPdf = (book.format == BookFormat::PDF);
-    drawPageEdgeExtensionBg(vg, gfx, page, x, y, w, h, hAlign, settings, theme, 0.0f, 0.0f, 1.0f);
+    bool useCrop = settings.smartAutoCrop && isSmartCropAllowed(book);
+    PageCropBox crop;
+    bool cropValid = useCrop && gfx.getImageCropBox(page.imageKey, crop) && crop.valid;
+    drawPageEdgeExtensionBg(vg, gfx, page, x, y, w, h, hAlign, settings, theme, 0.0f, 0.0f, 1.0f, -1.0f, cropValid);
 
     ColorRGBA cornerCol = imageBg;
     PageEdgeProfile prof;
-    if (settings.imageBgEdgeMatch && gfx.getImageEdgeProfile(page.imageKey, prof)) {
+    if (settings.imageBgEdgeMatch && gfx.getImageEdgeProfile(page.imageKey, prof, cropValid)) {
       cornerCol = prof.bottom[PageEdgeProfile::kSegs - 1];
     }
     float lum = 0.299f * cornerCol.r + 0.587f * cornerCol.g + 0.114f * cornerCol.b;
@@ -657,12 +671,24 @@ void ReaderView::renderSinglePage(NVGcontext* vg,
     if (imgHandle > 0) {
       int iw = 1, ih = 1;
       gfx.getImageSize(page.imageKey, iw, ih);
+      float cx0 = cropValid ? crop.x0 : 0.0f;
+      float cy0 = cropValid ? crop.y0 : 0.0f;
+      float cx1 = cropValid ? crop.x1 : 1.0f;
+      float cy1 = cropValid ? crop.y1 : 1.0f;
+      float cw = std::max(0.05f, cx1 - cx0);
+      float ch = std::max(0.05f, cy1 - cy0);
+      int effW = cropValid ? std::max(1, static_cast<int>(std::round(iw * cw))) : iw;
+      int effH = cropValid ? std::max(1, static_cast<int>(std::round(ih * ch))) : ih;
       float dx = x, dy = y, dw = w, dh = h;
-      computeImageDestRect(iw, ih, x, y, w, h,
+      computeImageDestRect(effW, effH, x, y, w, h,
                            hAlign == HAlign::FlushLeft,
                            hAlign == HAlign::FlushRight,
                            dx, dy, dw, dh);
-      NVGpaint p = nvgImagePattern(vg, dx, dy, dw, dh, 0.0f, imgHandle, 1.0f);
+      float patW = dw / cw;
+      float patH = dh / ch;
+      float patX = dx - cx0 * patW;
+      float patY = dy - cy0 * patH;
+      NVGpaint p = nvgImagePattern(vg, patX, patY, patW, patH, 0.0f, imgHandle, 1.0f);
       nvgBeginPath(vg);
       nvgRect(vg, dx, dy, dw, dh);
       nvgFillPaint(vg, p);
@@ -909,9 +935,10 @@ void ReaderView::renderSpreadToFbo(Gfx& gfx,
 
       ColorRGBA avgCol = imageBg;
       PageEdgeProfile prof1, prof2;
+      bool useCrop = settings.smartAutoCrop && isSmartCropAllowed(book);
       if (settings.imageBgEdgeMatch) {
-        bool ok1 = p1.isImagePage && gfx.getImageEdgeProfile(p1.imageKey, prof1);
-        bool ok2 = p2.isImagePage && gfx.getImageEdgeProfile(p2.imageKey, prof2);
+        bool ok1 = p1.isImagePage && gfx.getImageEdgeProfile(p1.imageKey, prof1, useCrop);
+        bool ok2 = p2.isImagePage && gfx.getImageEdgeProfile(p2.imageKey, prof2, useCrop);
         if (ok1 && ok2) {
           avgCol = {
             static_cast<uint8_t>((static_cast<int>(prof1.avg.r) + prof2.avg.r) / 2),
@@ -947,8 +974,9 @@ void ReaderView::renderSpreadToFbo(Gfx& gfx,
   } else {
     float singleW = std::min(780.0f, w);
     float singleX = (w - singleW) * 0.5f;
+    bool useCrop = settings.smartAutoCrop && isSmartCropAllowed(book);
     // Fill full spread width seamlessly with single page's extended edge field matching singleW dest rect
-    drawPageEdgeExtensionBg(vg, gfx, p1, 0.0f, 0.0f, w, h, HAlign::Center, settings, theme, 0.0f, 0.0f, 1.0f, singleW);
+    drawPageEdgeExtensionBg(vg, gfx, p1, 0.0f, 0.0f, w, h, HAlign::Center, settings, theme, 0.0f, 0.0f, 1.0f, singleW, useCrop);
     renderSinglePage(vg, gfx, store, book, p1, safeIdx + 1, singleX, 0, singleW, h,
                      settings, theme, imageBg, HAlign::Center, false, isPortrait, showHud);
   }
@@ -1006,14 +1034,16 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
   bool hasNextImg = (curIdx + 1 < totalP && ctx.book.pages[curIdx + 1].isImagePage &&
                      gfx.getImageHandle(ctx.book.pages[curIdx + 1].imageKey) > 0);
 
-  char sigBuf[192];
-  std::snprintf(sigBuf, sizeof(sigBuf), "%s|%d|%d|%d|%d|%.1f|%d|%d|%d|%d|%.1f|%d",
+  bool useCrop = ctx.settings.smartAutoCrop && isSmartCropAllowed(ctx.book);
+  char sigBuf[208];
+  std::snprintf(sigBuf, sizeof(sigBuf), "%s|%d|%d|%d|%d|%.1f|%d|%d|%d|%d|%.1f|%d|%d",
                 ctx.book.id.c_str(), curIdx, static_cast<int>(ctx.settings.readerTheme),
                 ctx.settings.fontSize, ctx.settings.twoPageSpread ? 1 : 0,
                 static_cast<float>(ctx.settings.lineHeight), ctx.settings.fontSerif ? 1 : 0,
                 ctx.settings.rotation, ctx.showHud ? 1 : 0,
                 (hasCurImg ? 1 : 0) + (hasNextImg ? 2 : 0), spreadH,
-                ctx.settings.imageBgEdgeMatch ? 1 : 0);
+                ctx.settings.imageBgEdgeMatch ? 1 : 0,
+                useCrop ? 1 : 0);
 
   // Capture turning snapshots once when turn starts — each uses its OWN independent edge profile!
   if (turnRunning_ && turnNeedsCapture_) {
@@ -1081,24 +1111,24 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
           float splitY = zSpreadY + zSpreadH * 0.5f;
           drawPageEdgeExtensionBg(vg, gfx, p1, 0, 0, virtualW, std::max(1.0f, splitY),
                                   HAlign::Center, ctx.settings, theme,
-                                  zSpreadY, 0.0f, outerRevAlpha);
+                                  zSpreadY, 0.0f, outerRevAlpha, -1.0f, useCrop);
           drawPageEdgeExtensionBg(vg, gfx, p2, 0, splitY, virtualW, std::max(1.0f, virtualH - splitY),
                                   HAlign::Center, ctx.settings, theme,
-                                  0.0f, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha);
+                                  0.0f, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha, -1.0f, useCrop);
         } else {
           float splitX = zSpreadX + zSpreadW * 0.5f;
           drawPageEdgeExtensionBg(vg, gfx, p1, 0, 0, std::max(1.0f, splitX), virtualH,
                                   HAlign::FlushRight, ctx.settings, theme,
-                                  zSpreadY, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha);
+                                  zSpreadY, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha, -1.0f, useCrop);
           drawPageEdgeExtensionBg(vg, gfx, p2, splitX, 0, std::max(1.0f, virtualW - splitX), virtualH,
                                   HAlign::FlushLeft, ctx.settings, theme,
-                                  zSpreadY, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha);
+                                  zSpreadY, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha, -1.0f, useCrop);
         }
       } else {
         float singleW = std::min(780.0f, spreadW) * animZoom_;
         drawPageEdgeExtensionBg(vg, gfx, p1, 0, 0, virtualW, virtualH,
                                 HAlign::Center, ctx.settings, theme,
-                                zSpreadY, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha, singleW);
+                                zSpreadY, std::max(0.0f, virtualH - (zSpreadY + zSpreadH)), outerRevAlpha, singleW, useCrop);
       }
     }
 
@@ -1725,7 +1755,7 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
     nvgFill(vg);
 
     float mw = std::min(440.0f, virtualW - 24.0f);
-    float mh = 308.0f;
+    float mh = 336.0f;
     float mx = (virtualW - mw) * 0.5f;
     float my = (virtualH - mh) * 0.5f;
     Gfx::drawFlushRect(vg, mx, my, mw, mh, 12.0f,
@@ -1997,8 +2027,46 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
     }
     ry += rh + rgap;
 
-    // Row 7: Thông số máy (CPU / RAM / Temp / FPS)
-    drawRowBg(7);
+    // Row 7: Cắt viền thông minh (chỉ khả dụng cho PDF / CBZ; mờ & khóa với EPUB / TXT)
+    {
+      bool canCrop = isSmartCropAllowed(ctx.book);
+      if (canCrop) {
+        drawRowBg(7);
+      } else {
+        Gfx::drawFlushRect(vg, mx + 14.0f, ry, rw, rh, 8.0f,
+                           gfx.ui(255, 255, 255, 5), nvgRGBA(0, 0, 0, 0), 0.0f, true);
+      }
+      drawIcon(vg, IconId::Crop, mx + 24.0f, ry + 6.0f, 14.0f,
+               canCrop ? gfx.ui(103, 232, 249, 255) : gfx.ui(148, 163, 184, 82));
+      nvgFontFace(vg, "sans-medium");
+      nvgFontSize(vg, 11.0f);
+      nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, canCrop ? gfx.ui(226, 232, 240, 255) : gfx.ui(148, 163, 184, 96));
+      nvgText(vg, mx + 44.0f, ry + 13.0f, "Cắt viền thông minh", nullptr);
+
+      bool cropOn = canCrop && ctx.settings.smartAutoCrop;
+      const char* cropLbl = !canCrop ? "Không hỗ trợ" : (cropOn ? "Bật" : "Tắt");
+      nvgFontFace(vg, "sans-medium");
+      nvgFontSize(vg, 10.0f);
+      float cb[4];
+      nvgTextBounds(vg, 0, 0, cropLbl, nullptr, cb);
+      float bw = canCrop ? std::max(54.0f, (cb[2] - cb[0]) + 18.0f) : ((cb[2] - cb[0]) + 16.0f);
+      float bx = mx + 14.0f + rw - 10.0f - bw;
+      Gfx::drawFlushRect(vg, bx, ry + 4.0f, bw, 18.0f, 4.0f,
+                         !canCrop ? gfx.ui(255, 255, 255, 10)
+                                  : (cropOn ? gfx.ui(14, 165, 233, 64) : gfx.ui(255, 255, 255, 20)),
+                         !canCrop ? gfx.ui(255, 255, 255, 18)
+                                  : (cropOn ? gfx.ui(56, 189, 248, 120) : gfx.ui(255, 255, 255, 36)),
+                         1.0f, true);
+      nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+      nvgFillColor(vg, !canCrop ? gfx.ui(148, 163, 184, 96)
+                                : (cropOn ? gfx.ui(186, 230, 253, 255) : gfx.ui(203, 213, 225, 255)));
+      nvgText(vg, bx + bw * 0.5f, ry + 13.0f, cropLbl, nullptr);
+    }
+    ry += rh + rgap;
+
+    // Row 8: Thông số máy (CPU / RAM / Temp / FPS)
+    drawRowBg(8);
     drawIcon(vg, IconId::Activity, mx + 24.0f, ry + 6.0f, 14.0f, gfx.ui(125, 211, 252, 255));
     nvgFontFace(vg, "sans-medium");
     nvgFontSize(vg, 11.0f);

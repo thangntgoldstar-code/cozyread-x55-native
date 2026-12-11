@@ -1040,15 +1040,25 @@ void App::handleButton(HandheldButton rawBtn) {
     // 1b. Quick Settings Drawer open
     if (quickMenuOpen_) {
       HandheldButton menuBtn = remapMenuDirection(rawBtn, settings_.rotation);
+      constexpr int kQuickMenuCount = 9;
+      constexpr int kQuickCropRow = 7;
+      bool canCrop = (ab->format == BookFormat::PDF || ab->format == BookFormat::CBZ);
+      auto stepQuickIdx = [&](int cur, int dir) -> int {
+        int next = (cur + dir + kQuickMenuCount) % kQuickMenuCount;
+        if (!canCrop && next == kQuickCropRow) {
+          next = (next + dir + kQuickMenuCount) % kQuickMenuCount;
+        }
+        return next;
+      };
       if (menuBtn == HandheldButton::B || menuBtn == HandheldButton::START) {
         sfx_.playToggle();
         quickMenuOpen_ = false;
       } else if (menuBtn == HandheldButton::UP) {
         sfx_.playHover();
-        quickMenuIndex_ = (quickMenuIndex_ + 7) % 8;
+        quickMenuIndex_ = stepQuickIdx(quickMenuIndex_, -1);
       } else if (menuBtn == HandheldButton::DOWN) {
         sfx_.playHover();
-        quickMenuIndex_ = (quickMenuIndex_ + 1) % 8;
+        quickMenuIndex_ = stepQuickIdx(quickMenuIndex_, 1);
       } else if (menuBtn == HandheldButton::LEFT || menuBtn == HandheldButton::RIGHT ||
                  menuBtn == HandheldButton::A) {
         int delta = (menuBtn == HandheldButton::LEFT) ? -1 : 1;
@@ -1092,6 +1102,15 @@ void App::handleButton(HandheldButton rawBtn) {
                                                : "Nền PDF/CBZ: Theo màu nền");
           markDirtySave();
         } else if (quickMenuIndex_ == 7) {
+          if (canCrop) {
+            sfx_.playToggle();
+            settings_.smartAutoCrop = !settings_.smartAutoCrop;
+            readerView_.invalidateSpreadCache();
+            showToast(settings_.smartAutoCrop ? "Cắt viền thông minh: Bật"
+                                              : "Cắt viền thông minh: Tắt");
+            markDirtySave();
+          }
+        } else if (quickMenuIndex_ == 8) {
           sfx_.playToggle();
           settings_.showReaderStats = !settings_.showReaderStats;
           if (settings_.showReaderStats) {
@@ -1173,6 +1192,10 @@ void App::handleButton(HandheldButton rawBtn) {
       tocOpen_ = true;
     } else if (btn == HandheldButton::START) {
       sfx_.playToggle();
+      bool canCrop = (ab->format == BookFormat::PDF || ab->format == BookFormat::CBZ);
+      if (!canCrop && quickMenuIndex_ == 7) {
+        quickMenuIndex_ = 8;
+      }
       quickMenuOpen_ = true;
     } else if (btn == HandheldButton::B) {
       if (showReaderHud_) {

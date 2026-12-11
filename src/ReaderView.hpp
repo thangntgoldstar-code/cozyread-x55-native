@@ -64,7 +64,8 @@ private:
                                float padTop,
                                float padBot,
                                float alpha = 1.0f,
-                               float layoutWOverride = -1.0f);
+                               float layoutWOverride = -1.0f,
+                               bool useAutoCrop = false);
 
   void renderSinglePage(NVGcontext* vg,
                         Gfx& gfx,

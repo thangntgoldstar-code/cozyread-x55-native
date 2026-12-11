@@ -77,8 +77,9 @@ public:
   void invalidateBookCover(const std::string& bookId);
   int getImageHandle(const std::string& key);
   bool getImageSize(const std::string& key, int& outW, int& outH);
-  bool getImageEdgeColor(const std::string& key, ColorRGBA& outColor) const;
-  bool getImageEdgeProfile(const std::string& key, PageEdgeProfile& outProfile) const;
+  bool getImageEdgeColor(const std::string& key, ColorRGBA& outColor, bool cropped = false) const;
+  bool getImageEdgeProfile(const std::string& key, PageEdgeProfile& outProfile, bool cropped = false) const;
+  bool getImageCropBox(const std::string& key, PageCropBox& outCrop) const;
 
   // Ensure FBO cover texture exists for a book; returns GL texture ID (0 if failed)
   GLuint ensureBookCoverTexture(const BookItem& book);
@@ -173,6 +174,8 @@ private:
     ColorRGBA edgeColor{0x12, 0x16, 0x20, 255};
     bool hasEdgeColor = false;
     PageEdgeProfile edgeProfile;
+    PageCropBox cropBox;
+    PageEdgeProfile cropEdgeProfile;
   };
 
   struct CachedCoverFbo {

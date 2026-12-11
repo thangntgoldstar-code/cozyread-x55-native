@@ -1325,20 +1325,33 @@ ColorRGBA computeCoverAmbientColor(const uint8_t* rgba, int w, int h) {
   };
 }
 
-bool computePageEdgeProfile(const uint8_t* rgba, int w, int h, PageEdgeProfile& outProf) {
+bool computePageEdgeProfileRect(const uint8_t* rgba,
+                                int w,
+                                int h,
+                                int bx0,
+                                int by0,
+                                int bx1,
+                                int by1,
+                                PageEdgeProfile& outProf) {
   outProf = PageEdgeProfile{};
   if (!rgba || w <= 4 || h <= 4) return false;
+  bx0 = std::clamp(bx0, 0, w - 4);
+  by0 = std::clamp(by0, 0, h - 4);
+  bx1 = std::clamp(bx1, bx0 + 4, w);
+  by1 = std::clamp(by1, by0 + 4, h);
+  int rw = bx1 - bx0;
+  int rh = by1 - by0;
 
   constexpr int N = PageEdgeProfile::kSegs;
-  const int bandX = std::clamp(static_cast<int>(std::round(w * 0.025f)), 3, 18);
-  const int bandY = std::clamp(static_cast<int>(std::round(h * 0.025f)), 3, 18);
-  const int inset = (w >= 48 && h >= 48) ? 2 : 0;
+  const int bandX = std::clamp(static_cast<int>(std::round(rw * 0.025f)), 3, 18);
+  const int bandY = std::clamp(static_cast<int>(std::round(rh * 0.025f)), 3, 18);
+  const int inset = (rw >= 48 && rh >= 48) ? 2 : 0;
 
   auto sampleBoxAvg = [&](int x0, int y0, int x1, int y1, ColorRGBA& dst) -> bool {
-    x0 = std::clamp(x0, 0, w - 1);
-    y0 = std::clamp(y0, 0, h - 1);
-    x1 = std::clamp(x1, x0 + 1, w);
-    y1 = std::clamp(y1, y0 + 1, h);
+    x0 = std::clamp(x0, bx0, bx1 - 1);
+    y0 = std::clamp(y0, by0, by1 - 1);
+    x1 = std::clamp(x1, x0 + 1, bx1);
+    y1 = std::clamp(y1, y0 + 1, by1);
     int sx = std::max(1, (x1 - x0) / 10);
     int sy = std::max(1, (y1 - y0) / 6);
     double sr = 0.0, sg = 0.0, sb = 0.0;
@@ -1369,30 +1382,30 @@ bool computePageEdgeProfile(const uint8_t* rgba, int w, int h, PageEdgeProfile& 
   int avgCnt = 0;
 
   for (int s = 0; s < N; ++s) {
-    int x0 = (s * w) / N;
-    int x1 = ((s + 1) * w) / N;
-    int y0 = (s * h) / N;
-    int y1 = ((s + 1) * h) / N;
+    int x0 = bx0 + (s * rw) / N;
+    int x1 = bx0 + ((s + 1) * rw) / N;
+    int y0 = by0 + (s * rh) / N;
+    int y1 = by0 + ((s + 1) * rh) / N;
 
-    if (sampleBoxAvg(x0, inset, x1, bandY, outProf.top[s])) {
+    if (sampleBoxAvg(x0, by0 + inset, x1, by0 + bandY, outProf.top[s])) {
       avgR += outProf.top[s].r;
       avgG += outProf.top[s].g;
       avgB += outProf.top[s].b;
       ++avgCnt;
     }
-    if (sampleBoxAvg(x0, h - bandY, x1, h - inset, outProf.bottom[s])) {
+    if (sampleBoxAvg(x0, by1 - bandY, x1, by1 - inset, outProf.bottom[s])) {
       avgR += outProf.bottom[s].r;
       avgG += outProf.bottom[s].g;
       avgB += outProf.bottom[s].b;
       ++avgCnt;
     }
-    if (sampleBoxAvg(inset, y0, bandX, y1, outProf.left[s])) {
+    if (sampleBoxAvg(bx0 + inset, y0, bx0 + bandX, y1, outProf.left[s])) {
       avgR += outProf.left[s].r;
       avgG += outProf.left[s].g;
       avgB += outProf.left[s].b;
       ++avgCnt;
     }
-    if (sampleBoxAvg(w - bandX, y0, w - inset, y1, outProf.right[s])) {
+    if (sampleBoxAvg(bx1 - bandX, y0, bx1 - inset, y1, outProf.right[s])) {
       avgR += outProf.right[s].r;
       avgG += outProf.right[s].g;
       avgB += outProf.right[s].b;
@@ -1408,6 +1421,201 @@ bool computePageEdgeProfile(const uint8_t* rgba, int w, int h, PageEdgeProfile& 
     255
   };
   outProf.valid = true;
+  return true;
+}
+
+bool computePageEdgeProfile(const uint8_t* rgba, int w, int h, PageEdgeProfile& outProf) {
+  return computePageEdgeProfileRect(rgba, w, h, 0, 0, w, h, outProf);
+}
+
+bool computePageAutoCropBox(const uint8_t* rgba, int w, int h, PageCropBox& outBox) {
+  outBox = PageCropBox{};
+  if (!rgba || w < 48 || h < 48) return false;
+
+  const int rimX = std::clamp(w / 90, 2, 12);
+  const int rimY = std::clamp(h / 90, 2, 12);
+  const int stepX = std::max(1, w / 360);
+  const int stepY = std::max(1, h / 460);
+
+  struct SideModel {
+    bool valid = false;
+    bool transparent = false;
+    int r = 255;
+    int g = 255;
+    int b = 255;
+  };
+
+  auto analyzeStrip = [&](bool horizontal, int fixedPos, int start, int end) -> SideModel {
+    SideModel m;
+    if (end <= start) return m;
+    constexpr int kSamples = 28;
+    int rs[kSamples]{}, gs[kSamples]{}, bs[kSamples]{};
+    int opaqueCnt = 0;
+    int transCnt = 0;
+
+    for (int i = 0; i < kSamples; ++i) {
+      int coord = start + (i * std::max(1, end - start - 1)) / std::max(1, kSamples - 1);
+      int px = horizontal ? coord : fixedPos;
+      int py = horizontal ? fixedPos : coord;
+      size_t idx = (static_cast<size_t>(py) * w + px) * 4;
+      if (rgba[idx + 3] < 128) {
+        ++transCnt;
+      } else {
+        rs[opaqueCnt] = rgba[idx + 0];
+        gs[opaqueCnt] = rgba[idx + 1];
+        bs[opaqueCnt] = rgba[idx + 2];
+        ++opaqueCnt;
+      }
+    }
+
+    if (transCnt >= kSamples - 3) {
+      m.valid = true;
+      m.transparent = true;
+      return m;
+    }
+    if (opaqueCnt < kSamples - 5) return m;
+
+    std::sort(rs, rs + opaqueCnt);
+    std::sort(gs, gs + opaqueCnt);
+    std::sort(bs, bs + opaqueCnt);
+    m.r = rs[opaqueCnt / 2];
+    m.g = gs[opaqueCnt / 2];
+    m.b = bs[opaqueCnt / 2];
+
+    // Check strip uniformity (~82% of samples must be very close to median)
+    int agreeCnt = 0;
+    for (int i = 0; i < opaqueCnt; ++i) {
+      int dr = std::abs(rs[i] - m.r);
+      int dg = std::abs(gs[i] - m.g);
+      int db = std::abs(bs[i] - m.b);
+      if (std::max({dr, dg, db}) <= 22) ++agreeCnt;
+    }
+    if (agreeCnt * 100 < opaqueCnt * 80) return m;
+
+    // Validate paper/letterbox margin signature (reject vibrant artwork like sky/grass/ocean)
+    int mx = std::max({m.r, m.g, m.b});
+    int mn = std::min({m.r, m.g, m.b});
+    int chroma = mx - mn;
+    int luma = (m.r * 3 + m.g * 6 + m.b) / 10;
+    bool isLightPaper = (luma >= 168 && chroma <= 60);
+    bool isDarkBorder = (mx <= 44 && chroma <= 22);
+    bool isNeutralMatte = (chroma <= 18);
+    if (!isLightPaper && !isDarkBorder && !isNeutralMatte) return m;
+
+    m.valid = true;
+    return m;
+  };
+
+  SideModel topM = analyzeStrip(true, rimY + 1, rimX, w - rimX);
+  SideModel botM = analyzeStrip(true, h - 1 - rimY - 1, rimX, w - rimX);
+  SideModel leftM = analyzeStrip(false, rimX + 1, rimY, h - rimY);
+  SideModel rightM = analyzeStrip(false, w - 1 - rimX - 1, rimY, h - rimY);
+
+  auto isFg = [&](size_t idx, const SideModel& m) -> bool {
+    if (m.transparent) return rgba[idx + 3] >= 128;
+    if (rgba[idx + 3] < 128) return false;
+    int dr = std::abs(static_cast<int>(rgba[idx + 0]) - m.r);
+    int dg = std::abs(static_cast<int>(rgba[idx + 1]) - m.g);
+    int db = std::abs(static_cast<int>(rgba[idx + 2]) - m.b);
+    return (dr + dg + db > 58) || (std::max({dr, dg, db}) > 26);
+  };
+
+  auto rowHasContent = [&](int y, const SideModel& m) -> bool {
+    const size_t rowBase = static_cast<size_t>(y) * w * 4;
+    int fgCount = 0;
+    int run = 0;
+    int maxRun = 0;
+    for (int x = rimX; x < w - rimX; x += stepX) {
+      if (isFg(rowBase + static_cast<size_t>(x) * 4, m)) {
+        ++fgCount;
+        ++run;
+        if (run > maxRun) maxRun = run;
+      } else {
+        run = 0;
+      }
+    }
+    return fgCount >= 2 && (maxRun >= 2 || fgCount >= 3);
+  };
+
+  auto colHasContent = [&](int x, const SideModel& m) -> bool {
+    int fgCount = 0;
+    int run = 0;
+    int maxRun = 0;
+    for (int y = rimY; y < h - rimY; y += stepY) {
+      size_t idx = (static_cast<size_t>(y) * w + x) * 4;
+      if (isFg(idx, m)) {
+        ++fgCount;
+        ++run;
+        if (run > maxRun) maxRun = run;
+      } else {
+        run = 0;
+      }
+    }
+    return fgCount >= 2 && (maxRun >= 2 || fgCount >= 3);
+  };
+
+  int topPx = 0;
+  if (topM.valid) {
+    topPx = rimY;
+    int limit = h * 45 / 100;
+    for (int y = rimY; y < limit; y += stepY) {
+      if (rowHasContent(y, topM)) break;
+      topPx = y;
+    }
+  }
+
+  int botPx = h;
+  if (botM.valid) {
+    botPx = h - rimY;
+    int limit = std::max(topPx + h * 30 / 100, h * 55 / 100);
+    for (int y = h - 1 - rimY; y >= limit; y -= stepY) {
+      if (rowHasContent(y, botM)) break;
+      botPx = y + 1;
+    }
+  }
+
+  int leftPx = 0;
+  if (leftM.valid) {
+    leftPx = rimX;
+    int limit = w * 45 / 100;
+    for (int x = rimX; x < limit; x += stepX) {
+      if (colHasContent(x, leftM)) break;
+      leftPx = x;
+    }
+  }
+
+  int rightPx = w;
+  if (rightM.valid) {
+    rightPx = w - rimX;
+    int limit = std::max(leftPx + w * 30 / 100, w * 55 / 100);
+    for (int x = w - 1 - rimX; x >= limit; x -= stepX) {
+      if (colHasContent(x, rightM)) break;
+      rightPx = x + 1;
+    }
+  }
+
+  // Add comfortable padding around trimmed content edges so text/artwork breathes
+  int padX = std::clamp(static_cast<int>(std::round(w * 0.016f)), 6, 22);
+  int padY = std::clamp(static_cast<int>(std::round(h * 0.016f)), 6, 22);
+  if (leftPx > 0) leftPx = std::max(0, leftPx - padX);
+  if (rightPx < w) rightPx = std::min(w, rightPx + padX);
+  if (topPx > 0) topPx = std::max(0, topPx - padY);
+  if (botPx < h) botPx = std::min(h, botPx + padY);
+
+  float nx0 = static_cast<float>(leftPx) / static_cast<float>(w);
+  float ny0 = static_cast<float>(topPx) / static_cast<float>(h);
+  float nx1 = static_cast<float>(rightPx) / static_cast<float>(w);
+  float ny1 = static_cast<float>(botPx) / static_cast<float>(h);
+
+  // Reject degenerate over-crops (e.g. near-blank divider pages) or negligible (<3.2%) trims
+  if ((nx1 - nx0) < 0.36f || (ny1 - ny0) < 0.36f) return false;
+  if ((nx1 - nx0) > 0.968f && (ny1 - ny0) > 0.968f) return false;
+
+  outBox.x0 = nx0;
+  outBox.y0 = ny0;
+  outBox.x1 = nx1;
+  outBox.y1 = ny1;
+  outBox.valid = true;
   return true;
 }
 
@@ -1871,6 +2079,7 @@ PersistedStateBundle parseSettingsBundle(const json& sj) {
     if (rot == 90 || rot == 180 || rot == 270) out.settings.rotation = rot;
     out.settings.fontSerif = (jStr(s, "fontFamily", "serif") == "serif");
     out.settings.imageBgEdgeMatch = (jStr(s, "imageBgMode", "theme") == "edge");
+    out.settings.smartAutoCrop = jBool(s, "smartAutoCrop", false);
     out.settings.showReaderStats = jBool(s, "showReaderStats", false);
   }
   out.activeFolder = jStr(sj, "activeFolder", "all");
@@ -1961,6 +2170,7 @@ void BookStore::saveState(const PersistedStateBundle& bundle,
     {"rotation", bundle.settings.rotation},
     {"fontFamily", bundle.settings.fontSerif ? "serif" : "sans"},
     {"imageBgMode", bundle.settings.imageBgEdgeMatch ? "edge" : "theme"},
+    {"smartAutoCrop", bundle.settings.smartAutoCrop},
     {"showReaderStats", bundle.settings.showReaderStats},
   };
   sj["activeFolder"] = bundle.activeFolder;
@@ -2289,6 +2499,18 @@ void BookStore::workerLoop() {
               if (img.ok) {
                 img.hasEdgeColor = computePageEdgeProfile(img.rgba.data(), img.width, img.height, img.edgeProfile);
                 img.edgeColor = img.edgeProfile.avg;
+                if (computePageAutoCropBox(img.rgba.data(), img.width, img.height, img.cropBox)) {
+                  int cx0 = static_cast<int>(std::round(img.cropBox.x0 * img.width));
+                  int cy0 = static_cast<int>(std::round(img.cropBox.y0 * img.height));
+                  int cx1 = static_cast<int>(std::round(img.cropBox.x1 * img.width));
+                  int cy1 = static_cast<int>(std::round(img.cropBox.y1 * img.height));
+                  if (!computePageEdgeProfileRect(img.rgba.data(), img.width, img.height,
+                                                  cx0, cy0, cx1, cy1, img.cropEdgeProfile)) {
+                    img.cropEdgeProfile = img.edgeProfile;
+                  }
+                } else {
+                  img.cropEdgeProfile = img.edgeProfile;
+                }
               }
               mz_free(ptr);
             }
@@ -2338,6 +2560,18 @@ void BookStore::workerLoop() {
             img.ok = true;
             img.hasEdgeColor = computePageEdgeProfile(img.rgba.data(), img.width, img.height, img.edgeProfile);
             img.edgeColor = img.edgeProfile.avg;
+            if (computePageAutoCropBox(img.rgba.data(), img.width, img.height, img.cropBox)) {
+              int cx0 = static_cast<int>(std::round(img.cropBox.x0 * img.width));
+              int cy0 = static_cast<int>(std::round(img.cropBox.y0 * img.height));
+              int cx1 = static_cast<int>(std::round(img.cropBox.x1 * img.width));
+              int cy1 = static_cast<int>(std::round(img.cropBox.y1 * img.height));
+              if (!computePageEdgeProfileRect(img.rgba.data(), img.width, img.height,
+                                              cx0, cy0, cx1, cy1, img.cropEdgeProfile)) {
+                img.cropEdgeProfile = img.edgeProfile;
+              }
+            } else {
+              img.cropEdgeProfile = img.edgeProfile;
+            }
           }
         }
         fz_always(ctx) {

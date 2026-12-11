@@ -616,6 +616,15 @@ void drawIcon(NVGcontext* vg,
       lineTo(vg, 2, 12);
       nvgStroke(vg);
       break;
+
+    case IconId::Crop:
+      nvgBeginPath(vg);
+      moveTo(vg, 6, 2); lineTo(vg, 6, 16);
+      quadTo(vg, 6, 18, 8, 18); lineTo(vg, 22, 18);
+      moveTo(vg, 18, 22); lineTo(vg, 18, 8);
+      quadTo(vg, 18, 6, 16, 6); lineTo(vg, 2, 6);
+      nvgStroke(vg);
+      break;
   }
 
   nvgRestore(vg);

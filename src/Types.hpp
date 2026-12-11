@@ -107,6 +107,14 @@ struct PageEdgeProfile {
   bool valid = false;
 };
 
+struct PageCropBox {
+  float x0 = 0.0f;
+  float y0 = 0.0f;
+  float x1 = 1.0f;
+  float y1 = 1.0f;
+  bool valid = false;
+};
+
 struct ThemePalette {
   const char* id;
   const char* name;
@@ -233,6 +241,7 @@ struct AppSettings {
   int rotation = 0; // 0, 90, 180, 270
   bool fontSerif = true;
   bool imageBgEdgeMatch = false;
+  bool smartAutoCrop = false;
   bool showReaderStats = false;
 };
 

@@ -23,6 +23,8 @@ struct DecodedImage {
   ColorRGBA edgeColor{0x12, 0x16, 0x20, 255};
   bool hasEdgeColor = false;
   PageEdgeProfile edgeProfile;
+  PageCropBox cropBox;
+  PageEdgeProfile cropEdgeProfile;
   bool ok = false;
 };
 

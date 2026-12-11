@@ -478,6 +478,8 @@ void Gfx::uploadDecodedImage(const DecodedImage& img) {
     ci.edgeColor = img.edgeColor;
     ci.hasEdgeColor = img.hasEdgeColor;
     ci.edgeProfile = img.edgeProfile;
+    ci.cropBox = img.cropBox;
+    ci.cropEdgeProfile = img.cropEdgeProfile;
     images_[img.key] = ci;
     if (isIncomingThumb) {
       invalidateBookCover(img.key.substr(6));
@@ -521,17 +523,34 @@ bool Gfx::getImageSize(const std::string& key, int& outW, int& outH) {
   return true;
 }
 
-bool Gfx::getImageEdgeColor(const std::string& key, ColorRGBA& outColor) const {
+bool Gfx::getImageEdgeColor(const std::string& key, ColorRGBA& outColor, bool cropped) const {
   auto it = images_.find(key);
-  if (it == images_.end() || !it->second.hasEdgeColor) return false;
+  if (it == images_.end()) return false;
+  if (cropped && it->second.cropBox.valid && it->second.cropEdgeProfile.valid) {
+    outColor = it->second.cropEdgeProfile.avg;
+    return true;
+  }
+  if (!it->second.hasEdgeColor) return false;
   outColor = it->second.edgeColor;
   return true;
 }
 
-bool Gfx::getImageEdgeProfile(const std::string& key, PageEdgeProfile& outProfile) const {
+bool Gfx::getImageEdgeProfile(const std::string& key, PageEdgeProfile& outProfile, bool cropped) const {
   auto it = images_.find(key);
-  if (it == images_.end() || !it->second.edgeProfile.valid) return false;
+  if (it == images_.end()) return false;
+  if (cropped && it->second.cropBox.valid && it->second.cropEdgeProfile.valid) {
+    outProfile = it->second.cropEdgeProfile;
+    return true;
+  }
+  if (!it->second.edgeProfile.valid) return false;
   outProfile = it->second.edgeProfile;
+  return true;
+}
+
+bool Gfx::getImageCropBox(const std::string& key, PageCropBox& outCrop) const {
+  auto it = images_.find(key);
+  if (it == images_.end() || !it->second.cropBox.valid) return false;
+  outCrop = it->second.cropBox;
   return true;
 }
 
