@@ -176,10 +176,17 @@ struct BookParaLine {
   std::string dropCapChar;
 };
 
+struct TextContentBlock {
+  bool isImage = false;
+  std::string text;
+  std::string imageKey;
+};
+
 struct TextChapterSource {
   std::string chapterTitle;
   std::string heading;
   std::vector<std::string> paragraphs;
+  std::vector<TextContentBlock> blocks;
 };
 
 struct BookPage {
@@ -188,7 +195,7 @@ struct BookPage {
   std::vector<std::string> paragraphs;
   std::vector<BookParaLine> laidOutParas;
   size_t startCharOffset = 0;
-  // For CBZ: "cbz:<bookId>:<idx>" ; For PDF: "pdf:<bookId>:<idx>"
+  // For CBZ: "cbz:<bookId>:<idx>" ; PDF: "pdf:<bookId>:<idx>" ; EPUB: "epub:<bookId>:<idx>"
   std::string imageKey;
   bool isImagePage = false;
 };

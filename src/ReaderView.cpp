@@ -529,13 +529,19 @@ void ReaderView::update(float dt, const Gfx& gfx, const ReaderRenderContext& ctx
   const ThemePalette& theme = getThemePalette(ctx.settings.readerTheme);
   int totalP = static_cast<int>(ctx.book.pages.size());
   int curIdx = totalP > 0 ? std::clamp(ctx.book.currentPage, 0, totalP - 1) : 0;
-  bool hasImagePage = (curIdx < totalP && ctx.book.pages[curIdx].isImagePage);
+  bool twoUpShowing = ctx.settings.twoPageSpread && (curIdx > 0) && (curIdx + 1 < totalP);
+  bool hasImagePage = (curIdx < totalP && ctx.book.pages[curIdx].isImagePage) ||
+                      (twoUpShowing && ctx.book.pages[curIdx + 1].isImagePage);
   bool isImageBook = (ctx.book.format == BookFormat::CBZ || ctx.book.format == BookFormat::PDF || hasImagePage);
 
-  if (isImageBook && !turnRunning_) {
-    const BookPage& cp = (curIdx < totalP) ? ctx.book.pages[curIdx] : BookPage{};
+  if (isImageBook && !turnRunning_ && curIdx < totalP) {
+    const BookPage& cp = ctx.book.pages[curIdx];
     PageEdgeProfile tmpProf;
-    bool curReady = !cp.isImagePage || cp.imageKey.empty() || gfx.getImageEdgeProfile(cp.imageKey, tmpProf);
+    bool ready1 = !cp.isImagePage || cp.imageKey.empty() || gfx.getImageEdgeProfile(cp.imageKey, tmpProf);
+    bool ready2 = !twoUpShowing || !ctx.book.pages[curIdx + 1].isImagePage ||
+                  ctx.book.pages[curIdx + 1].imageKey.empty() ||
+                  gfx.getImageEdgeProfile(ctx.book.pages[curIdx + 1].imageKey, tmpProf);
+    bool curReady = ready1 && ready2;
     if (!curReady) {
       wasWaitingCurImg_ = true;
     } else if (wasWaitingCurImg_) {
@@ -1042,9 +1048,10 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
 
   int totalP = static_cast<int>(ctx.book.pages.size());
   int curIdx = totalP > 0 ? std::clamp(ctx.book.currentPage, 0, totalP - 1) : 0;
-  bool hasImagePage = (curIdx < totalP && ctx.book.pages[curIdx].isImagePage);
-  bool isImageBook = (ctx.book.format == BookFormat::CBZ || ctx.book.format == BookFormat::PDF || hasImagePage);
   bool twoUpShowing = ctx.settings.twoPageSpread && (curIdx > 0) && (curIdx + 1 < totalP);
+  bool hasImagePage = (curIdx < totalP && ctx.book.pages[curIdx].isImagePage) ||
+                      (twoUpShowing && ctx.book.pages[curIdx + 1].isImagePage);
+  bool isImageBook = (ctx.book.format == BookFormat::CBZ || ctx.book.format == BookFormat::PDF || hasImagePage);
   bool isBookmarked =
       std::find(ctx.book.bookmarks.begin(), ctx.book.bookmarks.end(), curIdx) != ctx.book.bookmarks.end() ||
       (twoUpShowing && std::find(ctx.book.bookmarks.begin(), ctx.book.bookmarks.end(), curIdx + 1) != ctx.book.bookmarks.end());

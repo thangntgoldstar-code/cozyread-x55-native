@@ -374,7 +374,11 @@ void App::requestVisibleBookThumbs() {
 }
 
 void App::prefetchReaderPages(const BookItem& book) {
-  if (book.format != BookFormat::CBZ && book.format != BookFormat::PDF) return;
+  if (book.format != BookFormat::CBZ &&
+      book.format != BookFormat::PDF &&
+      book.format != BookFormat::EPUB) {
+    return;
+  }
   int total = static_cast<int>(book.pages.size());
   if (total <= 0) return;
   int targetW = (book.format == BookFormat::PDF) ? BookStore::READER_PDF_TARGET_W
@@ -529,7 +533,8 @@ void App::openBook(BookItem& book, bool silent, bool preserveHud) {
     book.currentPage = anchorSpreadPage(book.currentPage,
                                         static_cast<int>(book.pages.size()),
                                         settings_.twoPageSpread);
-    if (!book.pages[book.currentPage].isImagePage && !book.hasSavedCharOffset) {
+    if ((book.format == BookFormat::EPUB || book.format == BookFormat::TXT) &&
+        !book.hasSavedCharOffset) {
       book.savedCharOffset = book.pages[book.currentPage].startCharOffset;
       book.hasSavedCharOffset = true;
     }
@@ -618,7 +623,8 @@ void App::reflowActiveTextBook() {
                                        static_cast<int>(ab->pages.size()),
                                        settings_.twoPageSpread);
     if (!ab->pages.empty() && ab->currentPage < static_cast<int>(ab->pages.size()) &&
-        !ab->pages[ab->currentPage].isImagePage && !ab->hasSavedCharOffset) {
+        (ab->format == BookFormat::EPUB || ab->format == BookFormat::TXT) &&
+        !ab->hasSavedCharOffset) {
       ab->savedCharOffset = ab->pages[ab->currentPage].startCharOffset;
       ab->hasSavedCharOffset = true;
     }
@@ -685,7 +691,7 @@ void App::turnPage(bool next) {
   ab->currentPage = nextPage;
   ab->hasOpened = true;
   if (!ab->pages.empty() && ab->currentPage < static_cast<int>(ab->pages.size()) &&
-      !ab->pages[ab->currentPage].isImagePage) {
+      (ab->format == BookFormat::EPUB || ab->format == BookFormat::TXT)) {
     ab->savedCharOffset = ab->pages[ab->currentPage].startCharOffset;
     ab->hasSavedCharOffset = true;
   }
@@ -712,7 +718,7 @@ void App::jumpToPage(int pageIdx, const std::string& customToast) {
     ab->currentPage = clamped;
     ab->hasOpened = true;
     if (!ab->pages.empty() && ab->currentPage < static_cast<int>(ab->pages.size()) &&
-        !ab->pages[ab->currentPage].isImagePage) {
+        (ab->format == BookFormat::EPUB || ab->format == BookFormat::TXT)) {
       ab->savedCharOffset = ab->pages[ab->currentPage].startCharOffset;
       ab->hasSavedCharOffset = true;
     }
@@ -1635,7 +1641,8 @@ void App::update(float realDt) {
       gfx_.invalidateBookCover(bid);
     } else if (!activeBookId_.empty() &&
                (img.key.rfind("cbz:" + activeBookId_ + ":", 0) == 0 ||
-                img.key.rfind("pdf:" + activeBookId_ + ":", 0) == 0)) {
+                img.key.rfind("pdf:" + activeBookId_ + ":", 0) == 0 ||
+                img.key.rfind("epub:" + activeBookId_ + ":", 0) == 0)) {
       readerNeedsRefresh = true;
     }
   }

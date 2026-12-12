@@ -79,7 +79,8 @@ bool endsWithCI(const std::string& s, const std::string& suffix) {
 }
 
 bool isImageExt(const std::string& extLower) {
-  return extLower == ".jpg" || extLower == ".jpeg" || extLower == ".png" || extLower == ".webp";
+  return extLower == ".jpg" || extLower == ".jpeg" || extLower == ".png" ||
+         extLower == ".webp" || extLower == ".gif" || extLower == ".bmp";
 }
 
 bool isSupportedBookExt(const std::string& extLower) {
@@ -428,11 +429,17 @@ std::string resolveZipPosixPath(const std::string& baseDir, const std::string& h
   return norm;
 }
 
-void stripHtmlParagraphs(const std::string& htmlRaw,
-                         std::string& outHeading,
-                         std::vector<std::string>& outParagraphs) {
+struct HtmlRawBlock {
+  bool isImage = false;
+  std::string text;
+  std::string rawHref;
+};
+
+void extractHtmlBlocks(const std::string& htmlRaw,
+                       std::string& outHeading,
+                       std::vector<HtmlRawBlock>& outBlocks) {
   outHeading.clear();
-  outParagraphs.clear();
+  outBlocks.clear();
   std::string html = htmlRaw;
   if (html.size() >= 3 &&
       static_cast<unsigned char>(html[0]) == 0xEF &&
@@ -476,6 +483,23 @@ void stripHtmlParagraphs(const std::string& htmlRaw,
 
   std::string text;
   text.reserve(bodyEnd - bodyStart);
+  auto flushPendingText = [&]() {
+    if (text.empty()) return;
+    std::string decoded = decodeHtmlEntities(text);
+    std::istringstream iss(decoded);
+    std::string line;
+    while (std::getline(iss, line)) {
+      std::string c = collapseWhitespace(line);
+      if (!c.empty()) {
+        HtmlRawBlock blk;
+        blk.isImage = false;
+        blk.text = std::move(c);
+        outBlocks.push_back(std::move(blk));
+      }
+    }
+    text.clear();
+  };
+
   int skipDepth = 0;
   for (size_t i = bodyStart; i < bodyEnd;) {
     if (html[i] == '<') {
@@ -499,20 +523,63 @@ void stripHtmlParagraphs(const std::string& htmlRaw,
       std::string tagName = toLowerAscii(html.substr(nStart, nEnd - nStart));
       size_t colon = tagName.find(':');
       if (colon != std::string::npos) tagName = tagName.substr(colon + 1);
+      std::string attrs = (!isClose && nEnd < gt) ? html.substr(nEnd, gt - nEnd) : std::string();
 
-      if (tagName == "script" || tagName == "style" || tagName == "head" || tagName == "title") {
+      if (tagName == "script" || tagName == "style" || tagName == "head" ||
+          tagName == "title" || tagName == "desc") {
         if (isClose) skipDepth = std::max(0, skipDepth - 1);
         else if (!selfClose) ++skipDepth;
-      } else if (skipDepth == 0) {
-        if (tagName == "br" || tagName == "hr" ||
-            tagName == "p" || tagName == "div" ||
-            tagName == "li" || tagName == "blockquote" ||
-            tagName == "section" || tagName == "article" ||
-            tagName == "tr" || tagName == "pre" ||
-            (tagName.size() == 2 && tagName[0] == 'h' && tagName[1] >= '1' && tagName[1] <= '6')) {
+      } else if (skipDepth == 0 && !isClose) {
+        if (tagName == "img") {
+          std::string src = getAttrValue(attrs, "src");
+          if (src.empty()) src = getAttrValue(attrs, "data-src");
+          if (!src.empty()) {
+            flushPendingText();
+            HtmlRawBlock imgBlk;
+            imgBlk.isImage = true;
+            imgBlk.rawHref = std::move(src);
+            outBlocks.push_back(std::move(imgBlk));
+          }
+        } else if (tagName == "image") {
+          std::string href = getAttrValue(attrs, "xlink:href");
+          if (href.empty()) href = getAttrValue(attrs, "href");
+          if (!href.empty()) {
+            flushPendingText();
+            HtmlRawBlock imgBlk;
+            imgBlk.isImage = true;
+            imgBlk.rawHref = std::move(href);
+            outBlocks.push_back(std::move(imgBlk));
+          }
+        } else if (tagName == "object") {
+          std::string dataAttr = getAttrValue(attrs, "data");
+          std::string typeAttr = toLowerAscii(getAttrValue(attrs, "type"));
+          std::string ext = toLowerAscii(fs::path(dataAttr).extension().string());
+          if (!dataAttr.empty() &&
+              (typeAttr.rfind("image/", 0) == 0 || ext == ".svg" || isImageExt(ext))) {
+            flushPendingText();
+            HtmlRawBlock imgBlk;
+            imgBlk.isImage = true;
+            imgBlk.rawHref = std::move(dataAttr);
+            outBlocks.push_back(std::move(imgBlk));
+          }
+        } else if (tagName == "br" || tagName == "hr" ||
+                   tagName == "p" || tagName == "div" ||
+                   tagName == "li" || tagName == "blockquote" ||
+                   tagName == "section" || tagName == "article" ||
+                   tagName == "figure" || tagName == "figcaption" ||
+                   tagName == "table" || tagName == "tr" || tagName == "pre" ||
+                   (tagName.size() == 2 && tagName[0] == 'h' && tagName[1] >= '1' && tagName[1] <= '6')) {
           text.push_back('\n');
         } else if (tagName == "td" || tagName == "th") {
           text.push_back(' ');
+        }
+      } else if (skipDepth == 0 && isClose) {
+        if (tagName == "p" || tagName == "div" || tagName == "li" ||
+            tagName == "blockquote" || tagName == "section" || tagName == "article" ||
+            tagName == "figure" || tagName == "figcaption" || tagName == "tr" ||
+            tagName == "pre" ||
+            (tagName.size() == 2 && tagName[0] == 'h' && tagName[1] >= '1' && tagName[1] <= '6')) {
+          text.push_back('\n');
         }
       }
       i = gt + 1;
@@ -521,16 +588,11 @@ void stripHtmlParagraphs(const std::string& htmlRaw,
       ++i;
     }
   }
+  flushPendingText();
 
-  std::string decoded = decodeHtmlEntities(text);
-  std::istringstream iss(decoded);
-  std::string line;
-  while (std::getline(iss, line)) {
-    std::string c = collapseWhitespace(line);
-    if (!c.empty()) outParagraphs.push_back(std::move(c));
-  }
-  if (!outHeading.empty() && outParagraphs.size() > 1 && outParagraphs.front() == outHeading) {
-    outParagraphs.erase(outParagraphs.begin());
+  if (!outHeading.empty() && outBlocks.size() > 1 &&
+      !outBlocks.front().isImage && outBlocks.front().text == outHeading) {
+    outBlocks.erase(outBlocks.begin());
   }
 }
 
@@ -601,6 +663,40 @@ std::vector<BookPage> paginateParagraphs(const std::string& chapterTitle,
   return pages;
 }
 
+std::vector<BookPage> paginateTextBlocks(const std::string& chapterTitle,
+                                         const std::string& heading,
+                                         const std::vector<TextContentBlock>& blocks,
+                                         size_t maxChars = 1120) {
+  std::vector<BookPage> pages;
+  std::vector<std::string> run;
+  bool headingUsed = false;
+
+  auto flushRun = [&]() {
+    if (run.empty()) return;
+    auto chunked = paginateParagraphs(chapterTitle, headingUsed ? std::string() : heading, run, maxChars);
+    if (!chunked.empty()) headingUsed = true;
+    pages.insert(pages.end(),
+                 std::make_move_iterator(chunked.begin()),
+                 std::make_move_iterator(chunked.end()));
+    run.clear();
+  };
+
+  for (const auto& blk : blocks) {
+    if (blk.isImage) {
+      flushRun();
+      BookPage imgPg;
+      imgPg.chapter = chapterTitle;
+      imgPg.isImagePage = true;
+      imgPg.imageKey = blk.imageKey;
+      pages.push_back(std::move(imgPg));
+    } else if (!blk.text.empty()) {
+      run.push_back(blk.text);
+    }
+  }
+  flushRun();
+  return pages;
+}
+
 int naturalCompare(const std::string& a, const std::string& b) {
   size_t i = 0, j = 0;
   while (i < a.size() && j < b.size()) {
@@ -633,11 +729,12 @@ struct EpubParseResult {
   int chapterCount = 1;
   int64_t charCount = 0;
   int64_t wordCount = 0;
+  std::vector<std::string> imageEntries;
   std::vector<TextChapterSource> chapters;
   std::vector<BookPage> pages;
 };
 
-EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
+EpubParseResult parseEpub(const std::string& filePath, bool includePages, const std::string& bookId = "") {
   EpubParseResult res;
   res.title = cleanBookTitle(filePath);
   res.author = "Không rõ tác giả";
@@ -709,19 +806,30 @@ EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
     return extractByIndex(static_cast<mz_uint>(idx), outBytes);
   };
 
-  auto isLikelyValidImageBytes = [&](const std::vector<uint8_t>& bytes) -> bool {
-    if (bytes.size() < 32) return false;
+  auto isLikelyValidImageBytes = [&](const std::vector<uint8_t>& bytes, int* outW = nullptr, int* outH = nullptr) -> bool {
+    if (bytes.size() < 16) return false;
     int iw = 0, ih = 0, icomp = 0;
     if (stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &iw, &ih, &icomp) &&
         iw > 0 && ih > 0) {
+      if (outW) *outW = iw;
+      if (outH) *outH = ih;
       return true;
     }
     if (bytes.size() >= 12 &&
         std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
         std::memcmp(bytes.data() + 8, "WEBP", 4) == 0) {
+      if (outW) *outW = 0;
+      if (outH) *outH = 0;
       return true;
     }
     return false;
+  };
+
+  auto isPureSvgBytes = [&](const std::vector<uint8_t>& bytes) -> bool {
+    if (bytes.size() < 16) return false;
+    size_t headLen = std::min<size_t>(bytes.size(), 1024);
+    std::string head(reinterpret_cast<const char*>(bytes.data()), headLen);
+    return toLowerAscii(head).find("<svg") != std::string::npos;
   };
 
   auto extractFirstImageRefFromMarkup = [&](const std::string& markup) -> std::string {
@@ -746,6 +854,7 @@ EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
       std::string attrs = (nameEnd < gt) ? markup.substr(nameEnd, gt - nameEnd) : std::string();
       if (tag == "img") {
         std::string src = getAttrValue(attrs, "src");
+        if (src.empty()) src = getAttrValue(attrs, "data-src");
         if (!src.empty()) return src;
       } else if (tag == "image") {
         std::string href = getAttrValue(attrs, "xlink:href");
@@ -755,6 +864,45 @@ EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
       pos = gt + 1;
     }
     return {};
+  };
+
+  std::function<bool(const std::string&, int&, int&, int&, bool&, int)> resolveImageEntry =
+      [&](const std::string& resolvedPath, int& outZipIdx, int& outW, int& outH, bool& outIsSvg, int depth) -> bool {
+    if (resolvedPath.empty() || depth > 2) return false;
+    int idx = locateEntryIndex(resolvedPath, true);
+    if (idx < 0) return false;
+    std::vector<uint8_t> raw;
+    if (!extractByIndex(static_cast<mz_uint>(idx), raw)) return false;
+
+    int iw = 0, ih = 0;
+    if (isLikelyValidImageBytes(raw, &iw, &ih)) {
+      outZipIdx = idx;
+      outW = iw;
+      outH = ih;
+      outIsSvg = false;
+      return true;
+    }
+
+    std::string ext = toLowerAscii(fs::path(entryNames[idx]).extension().string());
+    if (depth < 2 && (ext == ".svg" || ext == ".xhtml" || ext == ".html" || ext == ".htm" || ext == ".xml")) {
+      std::string markup(reinterpret_cast<const char*>(raw.data()), raw.size());
+      std::string innerHref = extractFirstImageRefFromMarkup(markup);
+      if (!innerHref.empty()) {
+        std::string docDir = fs::path(entryNames[idx]).parent_path().generic_string();
+        std::string nextTarget = resolveZipPosixPath(docDir, innerHref);
+        if (resolveImageEntry(nextTarget, outZipIdx, outW, outH, outIsSvg, depth + 1)) {
+          return true;
+        }
+      }
+      if (ext == ".svg" && isPureSvgBytes(raw)) {
+        outZipIdx = idx;
+        outW = 0;
+        outH = 0;
+        outIsSvg = true;
+        return true;
+      }
+    }
+    return false;
   };
 
   std::function<bool(const std::string&, std::vector<uint8_t>&, int)> tryExtractCoverImage =
@@ -776,6 +924,10 @@ EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
         if (tryExtractCoverImage(nextTarget, outBytes, depth + 1)) {
           return true;
         }
+      }
+      if (ext == ".svg" && isPureSvgBytes(raw)) {
+        outBytes = std::move(raw);
+        return true;
       }
     }
     return false;
@@ -1022,30 +1174,114 @@ EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
 
   if (includePages) {
     std::set<std::string> uniqueChaps;
+    std::unordered_map<int, int> zipIdxToSlot;
+
+    auto internImageSlot = [&](const std::string& baseDir, const std::string& rawHref, bool spineHasText) -> std::string {
+      int zIdx = -1, iw = 0, ih = 0;
+      bool isSvg = false;
+      std::string resolved = resolveZipPosixPath(baseDir, rawHref);
+      if (!resolveImageEntry(resolved, zIdx, iw, ih, isSvg, 0) || zIdx < 0) {
+        return {};
+      }
+      if (!isSvg && iw > 0 && ih > 0) {
+        if (iw <= 8 || ih <= 8) return {};
+        if (spineHasText && iw < 48 && ih < 48) return {};
+        if (!spineHasText && (iw < 16 || ih < 16)) return {};
+      }
+      int slot = -1;
+      auto zit = zipIdxToSlot.find(zIdx);
+      if (zit != zipIdxToSlot.end()) {
+        slot = zit->second;
+      } else {
+        slot = static_cast<int>(res.imageEntries.size());
+        res.imageEntries.push_back(entryNames[static_cast<size_t>(zIdx)]);
+        zipIdxToSlot[zIdx] = slot;
+      }
+      return "epub:" + bookId + ":" + std::to_string(slot);
+    };
+
     for (size_t i = 0; i < spineHrefs.size(); ++i) {
+      const std::string& spinePath = spineHrefs[i];
+      std::string spExt = toLowerAscii(fs::path(spinePath).extension().string());
+
+      // EPUB 3 direct image or SVG spine entry
+      if (isImageExt(spExt) || spExt == ".svg") {
+        std::string imgKey = internImageSlot("", spinePath, false);
+        if (!imgKey.empty()) {
+          std::string chapTitle = "Trang " + std::to_string(i + 1);
+          uniqueChaps.insert(chapTitle);
+          TextChapterSource chap;
+          chap.chapterTitle = chapTitle;
+          chap.blocks.push_back({true, "", imgKey});
+          auto chunked = paginateTextBlocks(chapTitle, "", chap.blocks);
+          res.chapters.push_back(std::move(chap));
+          res.pages.insert(res.pages.end(),
+                           std::make_move_iterator(chunked.begin()),
+                           std::make_move_iterator(chunked.end()));
+        }
+        continue;
+      }
+
       std::string html;
-      if (!findEntry(spineHrefs[i], html)) continue;
+      if (!findEntry(spinePath, html)) continue;
       std::string heading;
-      std::vector<std::string> paras;
-      stripHtmlParagraphs(html, heading, paras);
+      std::vector<HtmlRawBlock> rawBlocks;
+      extractHtmlBlocks(html, heading, rawBlocks);
+      std::string docDir = fs::path(spinePath).parent_path().generic_string();
+
+      bool spineHasText = !heading.empty();
+      if (!spineHasText) {
+        for (const auto& rb : rawBlocks) {
+          if (!rb.isImage && !rb.text.empty()) {
+            spineHasText = true;
+            break;
+          }
+        }
+      }
+
       std::string chapTitle = heading.empty() ? ("Phần " + std::to_string(i + 1)) : heading;
-      uniqueChaps.insert(chapTitle);
-      for (const auto& p : paras) {
-        res.charCount += static_cast<int64_t>(utf8CharLength(p));
-        std::istringstream wiss(p);
-        std::string w;
-        while (wiss >> w) res.wordCount++;
+      TextChapterSource chap;
+      chap.chapterTitle = chapTitle;
+      chap.heading = heading;
+
+      for (const auto& rb : rawBlocks) {
+        if (rb.isImage) {
+          std::string imgKey = internImageSlot(docDir, rb.rawHref, spineHasText);
+          if (!imgKey.empty()) {
+            TextContentBlock blk;
+            blk.isImage = true;
+            blk.imageKey = std::move(imgKey);
+            chap.blocks.push_back(std::move(blk));
+          }
+        } else if (!rb.text.empty()) {
+          res.charCount += static_cast<int64_t>(utf8CharLength(rb.text));
+          std::istringstream wiss(rb.text);
+          std::string w;
+          while (wiss >> w) res.wordCount++;
+
+          chap.paragraphs.push_back(rb.text);
+          TextContentBlock blk;
+          blk.isImage = false;
+          blk.text = rb.text;
+          chap.blocks.push_back(std::move(blk));
+        }
       }
-      if (!paras.empty()) {
-        res.chapters.push_back({chapTitle, heading, paras});
+
+      if (!chap.blocks.empty() || !heading.empty()) {
+        uniqueChaps.insert(chapTitle);
+        auto chunked = paginateTextBlocks(chapTitle, heading, chap.blocks);
+        res.chapters.push_back(std::move(chap));
+        res.pages.insert(res.pages.end(),
+                         std::make_move_iterator(chunked.begin()),
+                         std::make_move_iterator(chunked.end()));
       }
-      auto chunked = paginateParagraphs(chapTitle, heading, paras);
-      res.pages.insert(res.pages.end(),
-                       std::make_move_iterator(chunked.begin()),
-                       std::make_move_iterator(chunked.end()));
     }
     if (res.chapters.empty()) {
-      res.chapters.push_back({res.title, "", {"Không tìm thấy nội dung văn bản trong tệp EPUB này."}});
+      TextChapterSource fallbackChap;
+      fallbackChap.chapterTitle = res.title;
+      fallbackChap.paragraphs = {"Không tìm thấy nội dung văn bản trong tệp EPUB này."};
+      fallbackChap.blocks.push_back({false, fallbackChap.paragraphs[0], ""});
+      res.chapters.push_back(std::move(fallbackChap));
     }
     if (res.pages.empty()) {
       BookPage fallback;
@@ -1057,28 +1293,40 @@ EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
   } else {
     int64_t totalChars = 0;
     int64_t totalWords = 0;
+    int64_t totalImgs = 0;
     size_t sampleCount = std::min<size_t>(spineHrefs.size(), 40);
     for (size_t i = 0; i < sampleCount; ++i) {
+      std::string spExt = toLowerAscii(fs::path(spineHrefs[i]).extension().string());
+      if (isImageExt(spExt) || spExt == ".svg") {
+        totalImgs++;
+        continue;
+      }
       std::string html;
       if (!findEntry(spineHrefs[i], html)) continue;
       std::string heading;
-      std::vector<std::string> paras;
-      stripHtmlParagraphs(html, heading, paras);
-      for (const auto& p : paras) {
-        totalChars += static_cast<int64_t>(utf8CharLength(p));
-        std::istringstream wiss(p);
-        std::string w;
-        while (wiss >> w) totalWords++;
+      std::vector<HtmlRawBlock> rawBlocks;
+      extractHtmlBlocks(html, heading, rawBlocks);
+      for (const auto& rb : rawBlocks) {
+        if (rb.isImage) {
+          totalImgs++;
+        } else {
+          totalChars += static_cast<int64_t>(utf8CharLength(rb.text));
+          std::istringstream wiss(rb.text);
+          std::string w;
+          while (wiss >> w) totalWords++;
+        }
       }
     }
     if (sampleCount > 0 && spineHrefs.size() > sampleCount) {
       double ratio = static_cast<double>(spineHrefs.size()) / static_cast<double>(sampleCount);
       totalChars = static_cast<int64_t>(totalChars * ratio);
       totalWords = static_cast<int64_t>(totalWords * ratio);
+      totalImgs = static_cast<int64_t>(totalImgs * ratio);
     }
     res.charCount = totalChars;
     res.wordCount = totalWords;
-    res.estimatedPages = std::max(1, static_cast<int>((totalChars + 560) / 1120));
+    int estTextPages = (totalChars > 0) ? static_cast<int>((totalChars + 560) / 1120) : 0;
+    res.estimatedPages = std::max(1, estTextPages + static_cast<int>(totalImgs));
   }
 
   mz_zip_reader_end(&zip);
@@ -1169,8 +1417,70 @@ bool decodeImageBufferToRGBA(fz_context* ctx,
   }
   if (pixels) stbi_image_free(pixels);
 
-  // Fallback to MuPDF image decoder (handles WebP, progressive variants, etc.)
-  if (!ctx) return false;
+  // Fallback to MuPDF image or pure vector SVG decoder (handles WebP, progressive variants, SVG)
+  if (!ctx || !data || len == 0) return false;
+
+  {
+    size_t headLen = std::min<size_t>(len, 1024);
+    std::string head(reinterpret_cast<const char*>(data), headLen);
+    if (toLowerAscii(head).find("<svg") != std::string::npos) {
+      fz_stream* stm = nullptr;
+      fz_document* svgDoc = nullptr;
+      fz_page* svgPage = nullptr;
+      fz_pixmap* svgPix = nullptr;
+      bool svgOk = false;
+      fz_try(ctx) {
+        stm = fz_open_memory(ctx, data, len);
+        svgDoc = fz_open_document_with_stream(ctx, "image/svg+xml", stm);
+        if (fz_count_pages(ctx, svgDoc) > 0) {
+          svgPage = fz_load_page(ctx, svgDoc, 0);
+          fz_rect bounds = fz_bound_page(ctx, svgPage);
+          float pw = std::max(1.0f, bounds.x1 - bounds.x0);
+          float ph = std::max(1.0f, bounds.y1 - bounds.y0);
+          float target = (maxDim > 0) ? static_cast<float>(maxDim) : 800.0f;
+          float scale = std::clamp(target / std::max(pw, ph), 0.25f, 6.0f);
+          svgPix = fz_new_pixmap_from_page(ctx, svgPage, fz_scale(scale, scale), fz_device_rgb(ctx), 0);
+          int sw = fz_pixmap_width(ctx, svgPix);
+          int sh = fz_pixmap_height(ctx, svgPix);
+          int stride = fz_pixmap_stride(ctx, svgPix);
+          int comp = fz_pixmap_components(ctx, svgPix);
+          const uint8_t* src = fz_pixmap_samples(ctx, svgPix);
+          if (sw > 0 && sh > 0 && src && (comp == 3 || comp == 4)) {
+            outRgba.resize(static_cast<size_t>(sw) * sh * 4);
+            for (int y = 0; y < sh; ++y) {
+              const uint8_t* row = src + y * stride;
+              uint8_t* dst = &outRgba[static_cast<size_t>(y) * sw * 4];
+              if (comp == 4) {
+                std::memcpy(dst, row, static_cast<size_t>(sw) * 4);
+              } else {
+                for (int x = 0; x < sw; ++x) {
+                  dst[x * 4 + 0] = row[x * 3 + 0];
+                  dst[x * 4 + 1] = row[x * 3 + 1];
+                  dst[x * 4 + 2] = row[x * 3 + 2];
+                  dst[x * 4 + 3] = 255;
+                }
+              }
+            }
+            outW = sw;
+            outH = sh;
+            svgOk = true;
+          }
+        }
+      }
+      fz_always(ctx) {
+        fz_drop_pixmap(ctx, svgPix);
+        fz_drop_page(ctx, svgPage);
+        fz_drop_document(ctx, svgDoc);
+        fz_drop_stream(ctx, stm);
+      }
+      fz_catch(ctx) {
+        svgOk = false;
+      }
+      if (svgOk && !outRgba.empty()) return true;
+      outRgba.clear();
+    }
+  }
+
   fz_buffer* fzbuf = nullptr;
   fz_image* img = nullptr;
   fz_pixmap* pix = nullptr;
@@ -1841,7 +2151,7 @@ std::vector<BookItem> BookStore::scanBooksDirectory(const std::vector<BookItem>&
     item.synopsis = std::string("Tệp ") + formatLabel(fmt) + " trong thư mục " + folderName;
 
     if (fmt == BookFormat::EPUB) {
-      auto epub = parseEpub(fullPath, false);
+      auto epub = parseEpub(fullPath, false, id);
       if (!epub.title.empty()) item.title = epub.title;
       if (!epub.author.empty()) item.author = epub.author;
       if (!epub.synopsis.empty()) item.synopsis = epub.synopsis;
@@ -2286,7 +2596,11 @@ bool BookStore::loadBookPages(BookItem& book) {
   if (!isContainedPath(booksDir_, book.filePath) || !fs::exists(book.filePath, ec)) return false;
 
   if (book.format == BookFormat::EPUB) {
-    auto epub = parseEpub(book.filePath, true);
+    auto epub = parseEpub(book.filePath, true, book.id);
+    {
+      std::lock_guard<std::mutex> lock(indexMtx_);
+      epubImagesById_[book.id] = std::move(epub.imageEntries);
+    }
     book.textChapters = std::move(epub.chapters);
     book.textLayoutSig.clear();
     if (epub.charCount > 0) {
@@ -2483,10 +2797,11 @@ void BookStore::requestImageDecode(const std::string& key, int targetWidth) {
     job.bookId = key.substr(6);
     if (job.bookId.empty()) return;
     job.filePath = (fs::path(thumbsDir_) / (job.bookId + ".jpg")).string();
-  } else if (key.rfind("cbz:", 0) == 0 || key.rfind("pdf:", 0) == 0) {
-    size_t c1 = key.find(':', 4);
+  } else if (key.rfind("cbz:", 0) == 0 || key.rfind("pdf:", 0) == 0 || key.rfind("epub:", 0) == 0) {
+    size_t prefixLen = (key[0] == 'e') ? 5 : 4;
+    size_t c1 = key.find(':', prefixLen);
     if (c1 == std::string::npos) return;
-    job.bookId = key.substr(4, c1 - 4);
+    job.bookId = key.substr(prefixLen, c1 - prefixLen);
     job.pageIdx = std::atoi(key.substr(c1 + 1).c_str());
     {
       std::lock_guard<std::mutex> lock(indexMtx_);
@@ -2494,14 +2809,18 @@ void BookStore::requestImageDecode(const std::string& key, int targetWidth) {
       if (it == bookPathById_.end()) return;
       job.filePath = it->second;
     }
-    job.kind = (key[0] == 'c') ? WorkerJob::Kind::CbzPage : WorkerJob::Kind::PdfPage;
+    job.kind = (key[0] == 'c') ? WorkerJob::Kind::CbzPage
+             : (key[0] == 'e') ? WorkerJob::Kind::EpubImage
+                               : WorkerJob::Kind::PdfPage;
   } else {
     job.kind = WorkerJob::Kind::ThumbFile;
     job.filePath = key;
   }
 
   std::lock_guard<std::mutex> lock(jobMtx_);
-  bool isPageJob = (job.kind == WorkerJob::Kind::PdfPage || job.kind == WorkerJob::Kind::CbzPage);
+  bool isPageJob = (job.kind == WorkerJob::Kind::PdfPage ||
+                    job.kind == WorkerJob::Kind::CbzPage ||
+                    job.kind == WorkerJob::Kind::EpubImage);
   for (auto it = jobQueue_.begin(); it != jobQueue_.end(); ++it) {
     if (it->key == key) {
       if (isPageJob && it != jobQueue_.begin()) {
@@ -2526,7 +2845,9 @@ void BookStore::closeBookResources(const std::string& bookId) {
   std::lock_guard<std::mutex> lock(jobMtx_);
   jobQueue_.erase(
       std::remove_if(jobQueue_.begin(), jobQueue_.end(), [&](const WorkerJob& j) {
-        return (j.kind == WorkerJob::Kind::PdfPage || j.kind == WorkerJob::Kind::CbzPage) &&
+        return (j.kind == WorkerJob::Kind::PdfPage ||
+                j.kind == WorkerJob::Kind::CbzPage ||
+                j.kind == WorkerJob::Kind::EpubImage) &&
                j.bookId == bookId;
       }),
       jobQueue_.end());
@@ -2645,6 +2966,45 @@ void BookStore::workerLoop() {
                 } else {
                   img.cropEdgeProfile = img.edgeProfile;
                 }
+              }
+              mz_free(ptr);
+            }
+          }
+          mz_zip_reader_end(&zip);
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lock(outMtx_);
+        readyImages_.push_back(std::move(img));
+      }
+      notifyWake();
+    } else if (job.kind == WorkerJob::Kind::EpubImage) {
+      std::string entryName;
+      {
+        std::lock_guard<std::mutex> lock(indexMtx_);
+        auto it = epubImagesById_.find(job.bookId);
+        if (it != epubImagesById_.end() &&
+            job.pageIdx >= 0 &&
+            job.pageIdx < static_cast<int>(it->second.size())) {
+          entryName = it->second[static_cast<size_t>(job.pageIdx)];
+        }
+      }
+
+      DecodedImage img;
+      img.key = job.key;
+      if (!entryName.empty()) {
+        mz_zip_archive zip{};
+        if (mz_zip_reader_init_file(&zip, job.filePath.c_str(), 0)) {
+          int eidx = mz_zip_reader_locate_file(&zip, entryName.c_str(), nullptr, 0);
+          if (eidx >= 0) {
+            size_t sz = 0;
+            void* ptr = mz_zip_reader_extract_to_heap(&zip, static_cast<mz_uint>(eidx), &sz, 0);
+            if (ptr) {
+              img.ok = decodeImageBufferToRGBA(ctx, static_cast<const uint8_t*>(ptr), sz, job.targetWidth, img.width, img.height, img.rgba);
+              if (img.ok) {
+                img.hasEdgeColor = computePageEdgeProfile(img.rgba.data(), img.width, img.height, img.edgeProfile);
+                img.edgeColor = img.edgeProfile.avg;
+                img.cropEdgeProfile = img.edgeProfile;
               }
               mz_free(ptr);
             }

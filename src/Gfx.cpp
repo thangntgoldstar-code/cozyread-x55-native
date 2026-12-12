@@ -490,8 +490,11 @@ void Gfx::uploadDecodedImage(const DecodedImage& img) {
 void Gfx::invalidateBookImages(const std::string& bookId) {
   std::string cbzPrefix = "cbz:" + bookId + ":";
   std::string pdfPrefix = "pdf:" + bookId + ":";
+  std::string epubPrefix = "epub:" + bookId + ":";
   for (auto it = images_.begin(); it != images_.end();) {
-    if (it->first.rfind(cbzPrefix, 0) == 0 || it->first.rfind(pdfPrefix, 0) == 0) {
+    if (it->first.rfind(cbzPrefix, 0) == 0 ||
+        it->first.rfind(pdfPrefix, 0) == 0 ||
+        it->first.rfind(epubPrefix, 0) == 0) {
       if (it->second.nvgHandle > 0) nvgDeleteImage(vg_, it->second.nvgHandle);
       it = images_.erase(it);
     } else {
@@ -1495,14 +1498,27 @@ bool Gfx::reflowTextBook(BookItem& book, const AppSettings& settings, bool showH
   size_t globalCharCursor = 0;
 
   for (const auto& chap : book.textChapters) {
-    if (chap.paragraphs.empty() && chap.heading.empty()) continue;
+    if (chap.blocks.empty() && chap.paragraphs.empty() && chap.heading.empty()) continue;
 
-    bool chapFirstPage = true;
+    std::vector<TextContentBlock> fallbackBlocks;
+    const std::vector<TextContentBlock>* blockList = &chap.blocks;
+    if (chap.blocks.empty() && !chap.paragraphs.empty()) {
+      fallbackBlocks.reserve(chap.paragraphs.size());
+      for (const auto& p : chap.paragraphs) {
+        fallbackBlocks.push_back({false, p, ""});
+      }
+      blockList = &fallbackBlocks;
+    }
+
+    bool pendingHeading = !chap.heading.empty();
+    bool hasOpenTextPage = false;
+    bool isFirstTextPara = true;
+    bool emittedAnyInChapter = false;
     BookPage curPage;
     SlotLayout slot{};
     float curY = 0.0f;
 
-    auto initPageSlot = [&](bool withHeading) {
+    auto beginTextPage = [&](bool withHeading) {
       int pageIdx = static_cast<int>(outPages.size());
       slot = getSlot(pageIdx);
       curPage = BookPage{};
@@ -1517,20 +1533,42 @@ bool Gfx::reflowTextBook(BookItem& book, const AppSettings& settings, bool showH
         curY += static_cast<float>(hLines.size()) * (slot.compactVertical ? 19.0f : 22.0f);
         curY += slot.compactVertical ? 4.0f : 8.0f;
         globalCharCursor += utf8Count(chap.heading) + 1;
+        pendingHeading = false;
       }
       ensureMetricFont(slot.effFontSize);
+      hasOpenTextPage = true;
+    };
+
+    auto flushOpenTextPage = [&]() {
+      if (hasOpenTextPage && (!curPage.laidOutParas.empty() || !curPage.heading.empty())) {
+        outPages.push_back(std::move(curPage));
+        emittedAnyInChapter = true;
+      }
+      curPage = BookPage{};
+      hasOpenTextPage = false;
     };
 
     auto flushCurrentPage = [&]() {
-      outPages.push_back(std::move(curPage));
-      chapFirstPage = false;
-      initPageSlot(false);
+      flushOpenTextPage();
+      beginTextPage(false);
     };
 
-    initPageSlot(true);
+    for (const auto& blk : *blockList) {
+      if (blk.isImage) {
+        if (blk.imageKey.empty()) continue;
+        flushOpenTextPage();
+        BookPage imgPg;
+        imgPg.chapter = chap.chapterTitle;
+        imgPg.isImagePage = true;
+        imgPg.imageKey = blk.imageKey;
+        imgPg.startCharOffset = globalCharCursor;
+        globalCharCursor += 1;
+        outPages.push_back(std::move(imgPg));
+        emittedAnyInChapter = true;
+        continue;
+      }
 
-    for (size_t pIdx = 0; pIdx < chap.paragraphs.size(); ++pIdx) {
-      const std::string& para = chap.paragraphs[pIdx];
+      const std::string& para = blk.text;
       if (para.empty()) continue;
 
       std::vector<TokenPiece> origTokens;
@@ -1541,6 +1579,10 @@ bool Gfx::reflowTextBook(BookItem& book, const AppSettings& settings, bool showH
       }
       if (origTokens.empty()) continue;
 
+      if (!hasOpenTextPage) {
+        beginTextPage(pendingHeading);
+      }
+
       // Break page cleanly BEFORE extracting Drop Cap so tall headings never lose the first char
       int availBeforePara = static_cast<int>(
           std::floor((slot.maxTextY - curY - 0.5f) / std::max(1.0f, slot.lineH)));
@@ -1549,8 +1591,9 @@ bool Gfx::reflowTextBook(BookItem& book, const AppSettings& settings, bool showH
         flushCurrentPage();
       }
 
-      bool hasDropCap = (pIdx == 0 && chapFirstPage && !curPage.heading.empty() &&
+      bool hasDropCap = (isFirstTextPara && !curPage.heading.empty() &&
                          !slot.compactVertical && utf8Count(para) > 1);
+      isFirstTextPara = false;
 
       std::string dropChar;
       bool dropNeedsSpace = false;
@@ -1704,8 +1747,10 @@ bool Gfx::reflowTextBook(BookItem& book, const AppSettings& settings, bool showH
       }
     }
 
-    if (!curPage.laidOutParas.empty() || !curPage.heading.empty()) {
-      outPages.push_back(std::move(curPage));
+    flushOpenTextPage();
+    if (!emittedAnyInChapter && pendingHeading) {
+      beginTextPage(true);
+      flushOpenTextPage();
     }
   }
 

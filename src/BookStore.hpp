@@ -113,7 +113,7 @@ public:
 
 private:
   struct WorkerJob {
-    enum class Kind { ThumbFile, CbzPage, PdfPage, PdfMeta };
+    enum class Kind { ThumbFile, CbzPage, PdfPage, PdfMeta, EpubImage };
     Kind kind = Kind::ThumbFile;
     std::string key;
     std::string bookId;
@@ -143,6 +143,7 @@ private:
   std::mutex indexMtx_;
   std::unordered_map<std::string, std::string> bookPathById_;
   std::unordered_map<std::string, std::vector<std::string>> cbzEntriesById_;
+  std::unordered_map<std::string, std::vector<std::string>> epubImagesById_;
 
   std::mutex jobMtx_;
   std::condition_variable jobCv_;
