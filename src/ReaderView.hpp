@@ -37,7 +37,7 @@ public:
   ~ReaderView();
 
   void shutdown(Gfx& gfx);
-  void invalidateSpreadCache();
+  void invalidateSpreadCache(bool cancelTurn = false);
   void update(float dt, const Gfx& gfx, const ReaderRenderContext& ctx);
   void render(Gfx& gfx, BookStore& store, const ReaderRenderContext& ctx);
   bool isAnimating() const { return isActiveAnim_; }

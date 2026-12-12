@@ -136,6 +136,11 @@ public:
   NVGcolor ui(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) const;
   NVGcolor ui(ColorRGBA c, float alphaMul = 1.0f) const;
 
+  // Dynamic layout-aware pagination for text books (EPUB/TXT)
+  static std::string makeTextLayoutSig(const AppSettings& settings, bool showHud);
+  static int pageForCharOffset(const std::vector<BookPage>& pages, size_t targetOffset);
+  bool reflowTextBook(BookItem& book, const AppSettings& settings, bool showHud);
+
   // Static helpers
   static NVGcolor toNvg(ColorRGBA c, float alphaMul = 1.0f);
   static float cubicBezier(float t, float x1, float y1, float x2, float y2);

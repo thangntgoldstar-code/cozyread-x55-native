@@ -49,7 +49,7 @@ private:
   BookItem* findBookById(const std::string& id);
   const BookItem* findBookById(const std::string& id) const;
 
-  void rebuildFilteredBooks();
+  void rebuildFilteredBooks(bool preserveFocus = false);
   void rebuildSearchResults();
   void clampIndices();
 
@@ -66,6 +66,7 @@ private:
   void openBook(BookItem& book, bool silent = false, bool preserveHud = false);
   void closeBook();
   void restartBookFromBeginning(BookItem& book);
+  void reflowActiveTextBook();
 
   void turnPage(bool next);
   void jumpToPage(int pageIdx, const std::string& customToast = "");
@@ -103,6 +104,7 @@ private:
   std::string activeFolder_ = "all";
   LibraryViewMode viewMode_ = LibraryViewMode::CoverFlow;
   int selectedIndex_ = 0;
+  std::string pendingFocusBookId_;
   float sphereTilt_ = 0.0f;
 
   std::string activeBookId_;

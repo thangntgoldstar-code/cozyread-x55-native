@@ -444,9 +444,13 @@ int ReaderView::ensureSepiaPaperTexture(NVGcontext* vg) {
   return sepiaPaperImg_;
 }
 
-void ReaderView::invalidateSpreadCache() {
+void ReaderView::invalidateSpreadCache(bool cancelTurn) {
   curCacheSig_.clear();
-  if (turnRunning_) {
+  if (cancelTurn) {
+    turnRunning_ = false;
+    turnNeedsCapture_ = false;
+    turnNeedsNewRefresh_ = false;
+  } else if (turnRunning_) {
     turnNeedsNewRefresh_ = true;
   }
 }
@@ -775,12 +779,15 @@ void ReaderView::renderSinglePage(NVGcontext* vg,
   NVGcolor textColor = Gfx::toNvg(theme.text);
   nvgFillColor(vg, textColor);
 
-  auto drawJustifiedLines = [&](const std::vector<std::string>& lines, float startX, float width) {
+  auto drawJustifiedLines = [&](const std::vector<std::string>& lines,
+                                float startX,
+                                float width,
+                                bool continuesAfter) {
     nvgFontFace(vg, bodyFont);
     nvgFontSize(vg, effFontSize);
     for (size_t li = 0; li < lines.size(); ++li) {
       if (curY + lineH > maxTextY) break;
-      bool isLast = (li + 1 == lines.size());
+      bool isLast = (!continuesAfter) && (li + 1 == lines.size());
       auto words = splitWords(lines[li]);
       if (!isLast && words.size() > 3) {
         float totalWordsW = 0.0f;
@@ -805,46 +812,82 @@ void ReaderView::renderSinglePage(NVGcontext* vg,
     }
   };
 
-  for (size_t pIdx = 0; pIdx < page.paragraphs.size(); ++pIdx) {
-    const std::string& para = page.paragraphs[pIdx];
-    bool hasDropCap = (pIdx == 0 && !page.heading.empty() && !compactVertical && para.size() > 1);
+  if (!page.laidOutParas.empty()) {
+    for (size_t pIdx = 0; pIdx < page.laidOutParas.size(); ++pIdx) {
+      const BookParaLine& lp = page.laidOutParas[pIdx];
+      if (lp.lines.empty()) continue;
 
-    if (hasDropCap) {
-      std::string restText;
-      std::string firstChar = utf8FirstChar(para, restText);
-      float capSize = std::round(effFontSize * 1.65f);
-      nvgFontFace(vg, "display-bold");
-      nvgFontSize(vg, capSize);
-      float cb[4];
-      nvgTextBounds(vg, 0, 0, firstChar.c_str(), nullptr, cb);
-      float capW = (cb[2] - cb[0]) + 4.0f;
-      nvgText(vg, x + px, curY + effFontSize + 2.0f, firstChar.c_str(), nullptr);
+      if (lp.hasDropCap && !lp.dropCapChar.empty()) {
+        float capSize = std::round(effFontSize * 1.65f);
+        nvgFontFace(vg, "display-bold");
+        nvgFontSize(vg, capSize);
+        float cb[4]{};
+        nvgTextBounds(vg, 0, 0, lp.dropCapChar.c_str(), nullptr, cb);
+        float capW = (cb[2] - cb[0]) + 4.0f;
+        nvgText(vg, x + px, curY + effFontSize + 2.0f, lp.dropCapChar.c_str(), nullptr);
 
-      nvgFontFace(vg, bodyFont);
-      nvgFontSize(vg, effFontSize);
-      auto firstLines = Gfx::wrapTextLines(vg, restText, std::max(40.0f, contentW - capW));
-      if (!firstLines.empty() && curY + lineH <= maxTextY) {
-        nvgText(vg, x + px + capW, curY + effFontSize, firstLines[0].c_str(), nullptr);
-        curY += lineH;
-        if (firstLines.size() > 1) {
-          std::string rem;
-          for (size_t j = 1; j < firstLines.size(); ++j) {
-            if (j > 1) rem += ' ';
-            rem += firstLines[j];
-          }
-          auto restLines = Gfx::wrapTextLines(vg, rem, contentW);
-          drawJustifiedLines(restLines, x + px, contentW);
+        nvgFontFace(vg, bodyFont);
+        nvgFontSize(vg, effFontSize);
+        if (curY + lineH <= maxTextY) {
+          std::vector<std::string> firstLineOnly = {lp.lines[0]};
+          bool firstLineCont = (lp.lines.size() > 1) || lp.continuesAfter;
+          drawJustifiedLines(firstLineOnly, x + px + capW, std::max(40.0f, contentW - capW), firstLineCont);
         }
+        if (lp.lines.size() > 1) {
+          std::vector<std::string> restLines(lp.lines.begin() + 1, lp.lines.end());
+          drawJustifiedLines(restLines, x + px, contentW, lp.continuesAfter);
+        }
+      } else {
+        drawJustifiedLines(lp.lines, x + px, contentW, lp.continuesAfter);
       }
-    } else {
-      nvgFontFace(vg, bodyFont);
-      nvgFontSize(vg, effFontSize);
-      auto lines = Gfx::wrapTextLines(vg, para, contentW);
-      drawJustifiedLines(lines, x + px, contentW);
-    }
 
-    curY += compactVertical ? 5.0f : 10.0f;
-    if (curY > maxTextY) break;
+      if (!lp.continuesAfter) {
+        curY += compactVertical ? 5.0f : 10.0f;
+      }
+      if (curY > maxTextY) break;
+    }
+  } else {
+    for (size_t pIdx = 0; pIdx < page.paragraphs.size(); ++pIdx) {
+      const std::string& para = page.paragraphs[pIdx];
+      bool hasDropCap = (pIdx == 0 && !page.heading.empty() && !compactVertical && para.size() > 1);
+
+      if (hasDropCap) {
+        std::string restText;
+        std::string firstChar = utf8FirstChar(para, restText);
+        float capSize = std::round(effFontSize * 1.65f);
+        nvgFontFace(vg, "display-bold");
+        nvgFontSize(vg, capSize);
+        float cb[4];
+        nvgTextBounds(vg, 0, 0, firstChar.c_str(), nullptr, cb);
+        float capW = (cb[2] - cb[0]) + 4.0f;
+        nvgText(vg, x + px, curY + effFontSize + 2.0f, firstChar.c_str(), nullptr);
+
+        nvgFontFace(vg, bodyFont);
+        nvgFontSize(vg, effFontSize);
+        auto firstLines = Gfx::wrapTextLines(vg, restText, std::max(40.0f, contentW - capW));
+        if (!firstLines.empty() && curY + lineH <= maxTextY) {
+          nvgText(vg, x + px + capW, curY + effFontSize, firstLines[0].c_str(), nullptr);
+          curY += lineH;
+          if (firstLines.size() > 1) {
+            std::string rem;
+            for (size_t j = 1; j < firstLines.size(); ++j) {
+              if (j > 1) rem += ' ';
+              rem += firstLines[j];
+            }
+            auto restLines = Gfx::wrapTextLines(vg, rem, contentW);
+            drawJustifiedLines(restLines, x + px, contentW, false);
+          }
+        }
+      } else {
+        nvgFontFace(vg, bodyFont);
+        nvgFontSize(vg, effFontSize);
+        auto lines = Gfx::wrapTextLines(vg, para, contentW);
+        drawJustifiedLines(lines, x + px, contentW, false);
+      }
+
+      curY += compactVertical ? 5.0f : 10.0f;
+      if (curY > maxTextY) break;
+    }
   }
 
   // Footer
@@ -1154,10 +1197,14 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
 
   // Decide if 3D Curl needs the 3-step Pass1 -> GLES2 Coons Curl Mesh -> Pass2 pipeline
   bool useGlCurl = (turnRunning_ && oldFbo_ && newFbo_ && ctx.settings.pageTurnMode == PageTurnMode::Curl);
+  bool fromTwoUp = ctx.settings.twoPageSpread && !isPortrait &&
+                   (capturedFromPage_ > 0) && (capturedFromPage_ + 1 < totalP);
+  bool toTwoUp = ctx.settings.twoPageSpread && !isPortrait &&
+                 (capturedToPage_ > 0) && (capturedToPage_ + 1 < totalP);
+  bool curlTwoP = fromTwoUp && toTwoUp;
   CurlGeometry curlGeo{};
   if (useGlCurl) {
-    bool twoP = ctx.settings.twoPageSpread && !isPortrait && (capturedFromPage_ > 0 && capturedToPage_ > 0);
-    curlGeo = buildCurlGeometry(spreadW, spreadH, turnElapsed_, ctx.turnNext, twoP);
+    curlGeo = buildCurlGeometry(spreadW, spreadH, turnElapsed_, ctx.turnNext, curlTwoP);
     if (curlGeo.p <= 0.002f) {
       useGlCurl = false;
     }
@@ -1195,7 +1242,7 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
   nvgTranslate(vg, -spreadW * 0.5f, -spreadH * 0.5f);
 
   if (useGlCurl) {
-    bool twoP = ctx.settings.twoPageSpread && !isPortrait && (capturedFromPage_ > 0 && capturedToPage_ > 0);
+    bool twoP = curlTwoP;
     float lumCurl = 0.299f * resolvedOuterBg.r + 0.587f * resolvedOuterBg.g + 0.114f * resolvedOuterBg.b;
     bool darkCurl = isImageBook ? (lumCurl < 128.0f) : theme.isDark;
 
@@ -2104,6 +2151,7 @@ void ReaderView::render(Gfx& gfx, BookStore& store, const ReaderRenderContext& c
 
     std::vector<int> sortedBms = ctx.book.bookmarks;
     std::sort(sortedBms.begin(), sortedBms.end());
+    sortedBms.erase(std::unique(sortedBms.begin(), sortedBms.end()), sortedBms.end());
 
     float mw = std::min(448.0f, virtualW - 24.0f);
     float maxH = virtualH * 0.86f;

@@ -1283,4 +1283,514 @@ void Gfx::drawTextTruncated(NVGcontext* vg,
   nvgText(vg, x, y, t.c_str(), nullptr);
 }
 
+std::string Gfx::makeTextLayoutSig(const AppSettings& settings, bool showHud) {
+  bool isPortrait = (settings.rotation == 90 || settings.rotation == 270);
+  char buf[96];
+  std::snprintf(buf, sizeof(buf), "%d|%.2f|%d|%d|%d|%d",
+                settings.fontSize,
+                settings.lineHeight,
+                settings.fontSerif ? 1 : 0,
+                settings.twoPageSpread ? 1 : 0,
+                isPortrait ? 1 : 0,
+                showHud ? 1 : 0);
+  return std::string(buf);
+}
+
+int Gfx::pageForCharOffset(const std::vector<BookPage>& pages, size_t targetOffset) {
+  if (pages.empty()) return 0;
+  auto it = std::upper_bound(pages.begin(), pages.end(), targetOffset,
+                             [](size_t off, const BookPage& pg) {
+                               return off < pg.startCharOffset;
+                             });
+  if (it == pages.begin()) return 0;
+  return static_cast<int>((it - pages.begin()) - 1);
+}
+
+bool Gfx::reflowTextBook(BookItem& book, const AppSettings& settings, bool showHud) {
+  if (!vg_) return false;
+  if (book.format != BookFormat::EPUB && book.format != BookFormat::TXT) return false;
+  if (book.textChapters.empty()) return false;
+
+  std::string targetSig = makeTextLayoutSig(settings, showHud);
+  if (book.textLayoutSig == targetSig && !book.pages.empty()) {
+    return false;
+  }
+
+  // Capture reading & bookmark anchors BEFORE re-paginating
+  bool useCharAnchor = false;
+  size_t charAnchor = 0;
+  bool useRatio = false;
+  double ratio = 0.0;
+  int exactPageHint = -1;
+  std::vector<size_t> bmCharAnchors;
+  std::vector<double> bmRatios;
+
+  if (book.hasSavedCharOffset) {
+    charAnchor = book.savedCharOffset;
+    useCharAnchor = true;
+  } else if (!book.textLayoutSig.empty() && !book.pages.empty()) {
+    int oldTot = static_cast<int>(book.pages.size());
+    int safeCur = std::clamp(book.currentPage, 0, oldTot - 1);
+    charAnchor = book.pages[safeCur].startCharOffset;
+    useCharAnchor = true;
+  } else if (book.currentPage > 0) {
+    if (book.savedTotalPages > 1) {
+      exactPageHint = book.currentPage;
+      ratio = std::clamp(static_cast<double>(book.currentPage) /
+                             static_cast<double>(book.savedTotalPages - 1),
+                         0.0, 1.0);
+      useRatio = true;
+    } else {
+      int estOld = std::max(1, static_cast<int>(book.pages.size()));
+      ratio = (estOld > 1) ? std::clamp(static_cast<double>(book.currentPage) /
+                                            static_cast<double>(estOld - 1),
+                                        0.0, 1.0)
+                           : 0.0;
+      useRatio = true;
+    }
+  }
+
+  if (book.bookmarkOffsets.empty() && !book.bookmarks.empty()) {
+    if (!book.textLayoutSig.empty() && !book.pages.empty()) {
+      int oldTot = static_cast<int>(book.pages.size());
+      bmCharAnchors.reserve(book.bookmarks.size());
+      for (int bm : book.bookmarks) {
+        int bs = std::clamp(bm, 0, oldTot - 1);
+        bmCharAnchors.push_back(book.pages[bs].startCharOffset);
+      }
+    } else {
+      int denom = std::max(1, (book.savedTotalPages > 1
+                                   ? book.savedTotalPages
+                                   : std::max(1, static_cast<int>(book.pages.size()))) -
+                                  1);
+      bmRatios.reserve(book.bookmarks.size());
+      for (int bm : book.bookmarks) {
+        bmRatios.push_back(std::clamp(static_cast<double>(bm) / static_cast<double>(denom), 0.0, 1.0));
+      }
+    }
+  }
+
+  auto utf8Count = [](const std::string& s) -> size_t {
+    size_t c = 0;
+    for (unsigned char ch : s) {
+      if ((ch & 0xC0) != 0x80) ++c;
+    }
+    return c;
+  };
+
+  auto extractFirstUtf8 = [](const std::string& s, std::string& outRest) -> std::string {
+    if (s.empty()) {
+      outRest.clear();
+      return "";
+    }
+    unsigned char c = static_cast<unsigned char>(s[0]);
+    size_t len = 1;
+    if (c < 0x80) len = 1;
+    else if ((c >> 5) == 0x6) len = 2;
+    else if ((c >> 4) == 0xE) len = 3;
+    else len = 4;
+    len = std::min(len, s.size());
+    outRest = s.substr(len);
+    return s.substr(0, len);
+  };
+
+  auto splitTokenForWidth = [&](const std::string& tok, float maxW, std::string& outHead, std::string& outTail) {
+    std::vector<size_t> starts;
+    for (size_t i = 0; i < tok.size();) {
+      starts.push_back(i);
+      unsigned char c = static_cast<unsigned char>(tok[i]);
+      if (c < 0x80) i += 1;
+      else if ((c >> 5) == 0x6) i += 2;
+      else if ((c >> 4) == 0xE) i += 3;
+      else i += 4;
+    }
+    if (starts.size() <= 1) {
+      outHead = tok;
+      outTail.clear();
+      return;
+    }
+    int lo = 1;
+    int hi = static_cast<int>(starts.size());
+    while (lo < hi) {
+      int mid = (lo + hi + 1) / 2;
+      size_t endByte = (mid < static_cast<int>(starts.size())) ? starts[mid] : tok.size();
+      std::string sub = tok.substr(0, endByte);
+      float wb[4]{};
+      float adv = nvgTextBounds(vg_, 0, 0, sub.c_str(), nullptr, wb);
+      if (std::max(adv, wb[2] - wb[0]) <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    size_t cutByte = (lo < static_cast<int>(starts.size())) ? starts[lo] : tok.size();
+    outHead = tok.substr(0, cutByte);
+    outTail = tok.substr(cutByte);
+  };
+
+  bool isPortrait = (settings.rotation == 90 || settings.rotation == 270);
+  float virtualW = isPortrait ? LOGICAL_H : LOGICAL_W;
+  float virtualH = isPortrait ? LOGICAL_W : LOGICAL_H;
+  float spreadH = std::max(40.0f, virtualH - (showHud ? 84.0f : 0.0f));
+  const char* bodyFont = settings.fontSerif ? "serif" : "sans";
+
+  struct SlotLayout {
+    float w;
+    float h;
+    bool compactVertical;
+    float px;
+    float py;
+    float contentW;
+    float effFontSize;
+    float lineH;
+    float maxTextY;
+    float paraGap;
+  };
+  auto getSlot = [&](int pageIdx) -> SlotLayout {
+    bool twoUpSlot = settings.twoPageSpread && (pageIdx > 0);
+    bool compactVertical = twoUpSlot && isPortrait;
+    float w = twoUpSlot ? (isPortrait ? virtualW : virtualW * 0.5f) : std::min(780.0f, virtualW);
+    float h = compactVertical ? (spreadH * 0.5f) : spreadH;
+    float px = compactVertical ? 20.0f : 24.0f;
+    float py = compactVertical ? 12.0f : 16.0f;
+    float contentW = std::max(40.0f, w - px * 2.0f);
+    float effFontSize = settings.fontSize *
+                        (compactVertical ? 0.82f : (settings.twoPageSpread && !isPortrait ? 0.86f : 0.96f)) *
+                        (showHud ? 0.92f : 1.0f);
+    float lineH = effFontSize * (compactVertical ? std::min(1.48f, settings.lineHeight) : settings.lineHeight);
+    float maxTextY = h - 30.0f;
+    float paraGap = compactVertical ? 5.0f : 10.0f;
+    return {w, h, compactVertical, px, py, contentW, effFontSize, lineH, maxTextY, paraGap};
+  };
+
+  float cachedEffFontSize = -1.0f;
+  float cachedSpaceW = 4.0f;
+  std::unordered_map<std::string, float> wordWCache;
+
+  auto ensureMetricFont = [&](float effFontSize) {
+    nvgFontFace(vg_, bodyFont);
+    nvgFontSize(vg_, effFontSize);
+    if (std::fabs(cachedEffFontSize - effFontSize) > 0.001f) {
+      cachedEffFontSize = effFontSize;
+      wordWCache.clear();
+      float wAB = nvgTextBounds(vg_, 0, 0, "ab", nullptr, nullptr);
+      float wASB = nvgTextBounds(vg_, 0, 0, "a b", nullptr, nullptr);
+      cachedSpaceW = std::max(effFontSize * 0.18f, wASB - wAB);
+    }
+  };
+
+  auto measureWord = [&](const std::string& w) -> float {
+    auto it = wordWCache.find(w);
+    if (it != wordWCache.end()) return it->second;
+    float wb[4]{};
+    float adv = nvgTextBounds(vg_, 0, 0, w.c_str(), nullptr, wb);
+    float width = std::max(adv, wb[2] - wb[0]);
+    wordWCache.emplace(w, width);
+    return width;
+  };
+
+  struct TokenPiece {
+    std::string text;
+    size_t trailingChars = 1;
+  };
+
+  std::vector<BookPage> outPages;
+  size_t globalCharCursor = 0;
+
+  for (const auto& chap : book.textChapters) {
+    if (chap.paragraphs.empty() && chap.heading.empty()) continue;
+
+    bool chapFirstPage = true;
+    BookPage curPage;
+    SlotLayout slot{};
+    float curY = 0.0f;
+
+    auto initPageSlot = [&](bool withHeading) {
+      int pageIdx = static_cast<int>(outPages.size());
+      slot = getSlot(pageIdx);
+      curPage = BookPage{};
+      curPage.chapter = chap.chapterTitle;
+      curPage.startCharOffset = globalCharCursor;
+      curY = slot.py + 26.0f;
+      if (withHeading && !chap.heading.empty()) {
+        curPage.heading = chap.heading;
+        nvgFontFace(vg_, "display");
+        nvgFontSize(vg_, slot.compactVertical ? 14.0f : 16.0f);
+        auto hLines = wrapTextLines(vg_, chap.heading, slot.contentW);
+        curY += static_cast<float>(hLines.size()) * (slot.compactVertical ? 19.0f : 22.0f);
+        curY += slot.compactVertical ? 4.0f : 8.0f;
+        globalCharCursor += utf8Count(chap.heading) + 1;
+      }
+      ensureMetricFont(slot.effFontSize);
+    };
+
+    auto flushCurrentPage = [&]() {
+      outPages.push_back(std::move(curPage));
+      chapFirstPage = false;
+      initPageSlot(false);
+    };
+
+    initPageSlot(true);
+
+    for (size_t pIdx = 0; pIdx < chap.paragraphs.size(); ++pIdx) {
+      const std::string& para = chap.paragraphs[pIdx];
+      if (para.empty()) continue;
+
+      std::vector<TokenPiece> origTokens;
+      {
+        std::istringstream wiss(para);
+        std::string w;
+        while (wiss >> w) origTokens.push_back({std::move(w), 1});
+      }
+      if (origTokens.empty()) continue;
+
+      // Break page cleanly BEFORE extracting Drop Cap so tall headings never lose the first char
+      int availBeforePara = static_cast<int>(
+          std::floor((slot.maxTextY - curY - 0.5f) / std::max(1.0f, slot.lineH)));
+      if (availBeforePara <= 0 &&
+          (!curPage.laidOutParas.empty() || !curPage.heading.empty())) {
+        flushCurrentPage();
+      }
+
+      bool hasDropCap = (pIdx == 0 && chapFirstPage && !curPage.heading.empty() &&
+                         !slot.compactVertical && utf8Count(para) > 1);
+
+      std::string dropChar;
+      bool dropNeedsSpace = false;
+      size_t dropCharLen = 0;
+      std::vector<TokenPiece> words;
+      if (hasDropCap) {
+        std::string restText;
+        dropChar = extractFirstUtf8(para, restText);
+        if (!restText.empty()) {
+          dropNeedsSpace = (restText[0] == ' ' || restText[0] == '\t' ||
+                            restText[0] == '\n' || restText[0] == '\r');
+          std::istringstream wiss(restText);
+          std::string w;
+          while (wiss >> w) words.push_back({std::move(w), 1});
+        }
+        if (words.empty()) {
+          hasDropCap = false;
+          dropChar.clear();
+          dropNeedsSpace = false;
+          words = std::move(origTokens);
+        } else {
+          dropCharLen = utf8Count(dropChar) + (dropNeedsSpace ? 1 : 0);
+        }
+      } else {
+        words = std::move(origTokens);
+      }
+
+      size_t wordCursor = 0;
+      bool dropPending = hasDropCap;
+
+      while (wordCursor < words.size()) {
+        int availLines = static_cast<int>(std::floor((slot.maxTextY - curY - 0.5f) / std::max(1.0f, slot.lineH)));
+        if (availLines <= 0) {
+          if (!curPage.laidOutParas.empty() || !curPage.heading.empty()) {
+            flushCurrentPage();
+            availLines = static_cast<int>(std::floor((slot.maxTextY - curY - 0.5f) / std::max(1.0f, slot.lineH)));
+          }
+          if (availLines <= 0) availLines = 1;
+          if (curPage.heading.empty() && dropPending) {
+            if (dropNeedsSpace) {
+              words.insert(words.begin() + static_cast<std::ptrdiff_t>(wordCursor), {dropChar, 1});
+            } else if (wordCursor < words.size()) {
+              words[wordCursor].text = dropChar + words[wordCursor].text;
+            } else {
+              words.push_back({dropChar, 1});
+            }
+            dropPending = false;
+            dropChar.clear();
+            dropNeedsSpace = false;
+            dropCharLen = 0;
+          }
+        }
+
+        float firstLineMaxW = slot.contentW;
+        if (dropPending) {
+          float capSize = std::round(slot.effFontSize * 1.65f);
+          nvgFontFace(vg_, "display-bold");
+          nvgFontSize(vg_, capSize);
+          float cb[4]{};
+          nvgTextBounds(vg_, 0, 0, dropChar.c_str(), nullptr, cb);
+          float capW = (cb[2] - cb[0]) + 4.0f;
+          firstLineMaxW = std::max(40.0f, slot.contentW - capW);
+          ensureMetricFont(slot.effFontSize);
+        } else {
+          ensureMetricFont(slot.effFontSize);
+        }
+
+        BookParaLine slice;
+        slice.hasDropCap = dropPending;
+        if (dropPending) slice.dropCapChar = dropChar;
+
+        size_t sliceChars = dropPending ? dropCharLen : 0;
+
+        int lineCount = 0;
+        while (lineCount < availLines && wordCursor < words.size()) {
+          float lineMaxW = (dropPending && lineCount == 0) ? firstLineMaxW : slot.contentW;
+          std::string lineStr;
+          float lineW = 0.0f;
+
+          while (wordCursor < words.size()) {
+            const std::string& w = words[wordCursor].text;
+            float wW = measureWord(w);
+            if (lineStr.empty()) {
+              if (wW > lineMaxW) {
+                std::string head, tail;
+                splitTokenForWidth(w, lineMaxW, head, tail);
+                sliceChars += utf8Count(head);
+                lineStr = std::move(head);
+                if (!tail.empty()) {
+                  words[wordCursor].text = std::move(tail);
+                } else {
+                  sliceChars += words[wordCursor].trailingChars;
+                  ++wordCursor;
+                }
+                break;
+              }
+              lineStr = w;
+              lineW = wW;
+              sliceChars += utf8Count(w) + words[wordCursor].trailingChars;
+              ++wordCursor;
+            } else {
+              float nextW = lineW + cachedSpaceW + wW;
+              if (nextW <= lineMaxW) {
+                lineStr.push_back(' ');
+                lineStr += w;
+                lineW = nextW;
+                sliceChars += utf8Count(w) + words[wordCursor].trailingChars;
+                ++wordCursor;
+              } else {
+                break;
+              }
+            }
+          }
+          if (!lineStr.empty()) {
+            slice.lines.push_back(std::move(lineStr));
+            ++lineCount;
+          } else {
+            break;
+          }
+        }
+
+        if (slice.lines.empty()) break;
+
+        slice.continuesAfter = (wordCursor < words.size());
+        dropPending = false;
+
+        std::string plainText;
+        if (slice.hasDropCap && !slice.dropCapChar.empty()) {
+          plainText = slice.dropCapChar;
+        }
+        for (size_t li = 0; li < slice.lines.size(); ++li) {
+          if (!plainText.empty() && (!(slice.hasDropCap && li == 0) || dropNeedsSpace)) {
+            plainText.push_back(' ');
+          }
+          plainText += slice.lines[li];
+        }
+        globalCharCursor += sliceChars;
+
+        curY += static_cast<float>(slice.lines.size()) * slot.lineH;
+        if (!slice.continuesAfter) {
+          curY += slot.paraGap;
+        }
+
+        bool needNextPage = slice.continuesAfter;
+        curPage.paragraphs.push_back(std::move(plainText));
+        curPage.laidOutParas.push_back(std::move(slice));
+
+        if (needNextPage) {
+          flushCurrentPage();
+        }
+      }
+    }
+
+    if (!curPage.laidOutParas.empty() || !curPage.heading.empty()) {
+      outPages.push_back(std::move(curPage));
+    }
+  }
+
+  if (outPages.empty()) {
+    BookPage fallback;
+    fallback.chapter = book.title;
+    fallback.paragraphs = {"Không tìm thấy nội dung văn bản."};
+    outPages.push_back(std::move(fallback));
+  }
+
+  int newTotal = std::max(1, static_cast<int>(outPages.size()));
+
+  int nextCur = 0;
+  if (useCharAnchor) {
+    nextCur = pageForCharOffset(outPages, charAnchor);
+  } else if (exactPageHint >= 0 && book.savedTotalPages == newTotal) {
+    nextCur = std::clamp(exactPageHint, 0, newTotal - 1);
+  } else if (useRatio) {
+    nextCur = std::clamp(static_cast<int>(std::llround(ratio * std::max(0, newTotal - 1))),
+                         0, newTotal - 1);
+  }
+
+  if (settings.twoPageSpread && nextCur > 0) {
+    nextCur = ((nextCur - 1) / 2) * 2 + 1;
+  }
+  nextCur = std::clamp(nextCur, 0, newTotal - 1);
+
+  if (!book.bookmarkOffsets.empty()) {
+    std::sort(book.bookmarkOffsets.begin(), book.bookmarkOffsets.end());
+    for (size_t& off : book.bookmarkOffsets) {
+      if (off > globalCharCursor) off = globalCharCursor;
+    }
+    book.bookmarkOffsets.erase(std::unique(book.bookmarkOffsets.begin(), book.bookmarkOffsets.end()),
+                               book.bookmarkOffsets.end());
+    std::vector<int> mapped;
+    mapped.reserve(book.bookmarkOffsets.size());
+    for (size_t off : book.bookmarkOffsets) {
+      mapped.push_back(std::clamp(pageForCharOffset(outPages, off), 0, newTotal - 1));
+    }
+    std::sort(mapped.begin(), mapped.end());
+    mapped.erase(std::unique(mapped.begin(), mapped.end()), mapped.end());
+    book.bookmarks = std::move(mapped);
+  } else if (!book.bookmarks.empty()) {
+    std::vector<int> mapped;
+    if (!bmCharAnchors.empty() && bmCharAnchors.size() == book.bookmarks.size()) {
+      mapped.reserve(bmCharAnchors.size());
+      for (size_t off : bmCharAnchors) {
+        mapped.push_back(std::clamp(pageForCharOffset(outPages, off), 0, newTotal - 1));
+      }
+    } else if (!bmRatios.empty()) {
+      if (book.savedTotalPages == newTotal) {
+        for (int bm : book.bookmarks) {
+          mapped.push_back(std::clamp(bm, 0, newTotal - 1));
+        }
+      } else {
+        mapped.reserve(bmRatios.size());
+        for (double r : bmRatios) {
+          mapped.push_back(std::clamp(static_cast<int>(std::llround(r * std::max(0, newTotal - 1))),
+                                      0, newTotal - 1));
+        }
+      }
+    }
+    std::sort(mapped.begin(), mapped.end());
+    mapped.erase(std::unique(mapped.begin(), mapped.end()), mapped.end());
+    book.bookmarks = std::move(mapped);
+    book.bookmarkOffsets.clear();
+    book.bookmarkOffsets.reserve(book.bookmarks.size());
+    for (int bm : book.bookmarks) {
+      book.bookmarkOffsets.push_back(outPages[std::clamp(bm, 0, newTotal - 1)].startCharOffset);
+    }
+  }
+
+  book.pages = std::move(outPages);
+  book.totalPages = newTotal;
+  book.savedTotalPages = newTotal;
+  book.currentPage = nextCur;
+  if (!book.hasSavedCharOffset) {
+    book.savedCharOffset = book.pages[nextCur].startCharOffset;
+    book.hasSavedCharOffset = true;
+  } else if (book.savedCharOffset > globalCharCursor) {
+    book.savedCharOffset = globalCharCursor;
+  }
+  book.textLayoutSig = std::move(targetSig);
+  book.pagesLoaded = true;
+  return true;
+}
+
 } // namespace cozy

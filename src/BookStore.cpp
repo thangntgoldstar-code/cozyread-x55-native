@@ -265,6 +265,12 @@ std::string decodeHtmlEntities(const std::string& s) {
         if (low == "ndash" || low == "#8211") { appendUtf8(out, 0x2013); i = semi + 1; continue; }
         if (low == "mdash" || low == "#8212") { appendUtf8(out, 0x2014); i = semi + 1; continue; }
         if (low == "hellip" || low == "#8230") { appendUtf8(out, 0x2026); i = semi + 1; continue; }
+        if (low == "lsquo" || low == "#8216") { appendUtf8(out, 0x2018); i = semi + 1; continue; }
+        if (low == "rsquo" || low == "#8217") { appendUtf8(out, 0x2019); i = semi + 1; continue; }
+        if (low == "ldquo" || low == "#8220") { appendUtf8(out, 0x201C); i = semi + 1; continue; }
+        if (low == "rdquo" || low == "#8221") { appendUtf8(out, 0x201D); i = semi + 1; continue; }
+        if (low == "laquo" || low == "#171")  { appendUtf8(out, 0x00AB); i = semi + 1; continue; }
+        if (low == "raquo" || low == "#187")  { appendUtf8(out, 0x00BB); i = semi + 1; continue; }
         if (low.size() > 1 && low[0] == '#') {
           uint32_t cp = 0;
           try {
@@ -422,35 +428,21 @@ std::string resolveZipPosixPath(const std::string& baseDir, const std::string& h
   return norm;
 }
 
-void stripHtmlParagraphs(const std::string& html,
+void stripHtmlParagraphs(const std::string& htmlRaw,
                          std::string& outHeading,
                          std::vector<std::string>& outParagraphs) {
   outHeading.clear();
   outParagraphs.clear();
-
-  // Extract first h1..h3 as heading
-  std::string low = toLowerAscii(html);
-  for (const char* htag : {"<h1", "<h2", "<h3"}) {
-    size_t p = low.find(htag);
-    if (p != std::string::npos) {
-      size_t gt = low.find('>', p);
-      std::string closeTag = std::string("</") + (htag + 1) + ">";
-      size_t end = (gt != std::string::npos) ? low.find(closeTag, gt + 1) : std::string::npos;
-      if (end != std::string::npos) {
-        std::string inner = html.substr(gt + 1, end - gt - 1);
-        std::string clean;
-        bool inT = false;
-        for (char c : inner) {
-          if (c == '<') inT = true;
-          else if (c == '>') { inT = false; clean.push_back(' '); }
-          else if (!inT) clean.push_back(c);
-        }
-        outHeading = collapseWhitespace(decodeHtmlEntities(clean));
-        if (!outHeading.empty()) break;
-      }
-    }
+  std::string html = htmlRaw;
+  if (html.size() >= 3 &&
+      static_cast<unsigned char>(html[0]) == 0xEF &&
+      static_cast<unsigned char>(html[1]) == 0xBB &&
+      static_cast<unsigned char>(html[2]) == 0xBF) {
+    html.erase(0, 3);
   }
 
+  // Extract first h1..h3 inside body (or document) as heading
+  std::string low = toLowerAscii(html);
   size_t bodyStart = 0;
   size_t bodyEnd = html.size();
   size_t bOpen = low.find("<body");
@@ -461,30 +453,71 @@ void stripHtmlParagraphs(const std::string& html,
     if (bClose != std::string::npos) bodyEnd = bClose;
   }
 
+  for (const char* htag : {"<h1", "<h2", "<h3"}) {
+    size_t p = low.find(htag, bodyStart);
+    if (p != std::string::npos && p < bodyEnd) {
+      size_t gt = low.find('>', p);
+      std::string closeTag = std::string("</") + (htag + 1) + ">";
+      size_t end = (gt != std::string::npos) ? low.find(closeTag, gt + 1) : std::string::npos;
+      if (end != std::string::npos && end <= bodyEnd) {
+        std::string inner = html.substr(gt + 1, end - gt - 1);
+        std::string clean;
+        bool inT = false;
+        for (char c : inner) {
+          if (c == '<') inT = true;
+          else if (c == '>') { inT = false; }
+          else if (!inT) clean.push_back(c);
+        }
+        outHeading = collapseWhitespace(decodeHtmlEntities(clean));
+        if (!outHeading.empty()) break;
+      }
+    }
+  }
+
   std::string text;
   text.reserve(bodyEnd - bodyStart);
-  bool skipBlock = false;
+  int skipDepth = 0;
   for (size_t i = bodyStart; i < bodyEnd;) {
     if (html[i] == '<') {
+      if (i + 3 < bodyEnd && html.compare(i, 4, "<!--") == 0) {
+        size_t commEnd = html.find("-->", i + 4);
+        i = (commEnd == std::string::npos) ? bodyEnd : (commEnd + 3);
+        continue;
+      }
       size_t gt = html.find('>', i);
       if (gt == std::string::npos) break;
-      std::string tagLow = toLowerAscii(html.substr(i + 1, gt - i - 1));
-      if (tagLow.rfind("script", 0) == 0 || tagLow.rfind("style", 0) == 0) {
-        skipBlock = true;
-      } else if (tagLow.rfind("/script", 0) == 0 || tagLow.rfind("/style", 0) == 0) {
-        skipBlock = false;
-      } else if (!skipBlock) {
-        if (tagLow.rfind("/p", 0) == 0 || tagLow.rfind("/div", 0) == 0 ||
-            tagLow.rfind("/h", 0) == 0 || tagLow.rfind("/li", 0) == 0 ||
-            tagLow.rfind("/blockquote", 0) == 0 || tagLow.rfind("br", 0) == 0) {
+      bool selfClose = (gt > i + 1 && html[gt - 1] == '/');
+      size_t nStart = i + 1;
+      bool isClose = (nStart < gt && html[nStart] == '/');
+      if (isClose) ++nStart;
+      while (nStart < gt && std::isspace(static_cast<unsigned char>(html[nStart]))) ++nStart;
+      size_t nEnd = nStart;
+      while (nEnd < gt && !std::isspace(static_cast<unsigned char>(html[nEnd])) &&
+             html[nEnd] != '/') {
+        ++nEnd;
+      }
+      std::string tagName = toLowerAscii(html.substr(nStart, nEnd - nStart));
+      size_t colon = tagName.find(':');
+      if (colon != std::string::npos) tagName = tagName.substr(colon + 1);
+
+      if (tagName == "script" || tagName == "style" || tagName == "head" || tagName == "title") {
+        if (isClose) skipDepth = std::max(0, skipDepth - 1);
+        else if (!selfClose) ++skipDepth;
+      } else if (skipDepth == 0) {
+        if (tagName == "br" || tagName == "hr" ||
+            tagName == "p" || tagName == "div" ||
+            tagName == "li" || tagName == "blockquote" ||
+            tagName == "section" || tagName == "article" ||
+            tagName == "tr" || tagName == "pre" ||
+            (tagName.size() == 2 && tagName[0] == 'h' && tagName[1] >= '1' && tagName[1] <= '6')) {
           text.push_back('\n');
-        } else {
+        } else if (tagName == "td" || tagName == "th") {
           text.push_back(' ');
         }
       }
       i = gt + 1;
     } else {
-      if (!skipBlock) text.push_back(html[i]);
+      if (skipDepth == 0) text.push_back(html[i]);
       ++i;
     }
   }
@@ -495,6 +528,9 @@ void stripHtmlParagraphs(const std::string& html,
   while (std::getline(iss, line)) {
     std::string c = collapseWhitespace(line);
     if (!c.empty()) outParagraphs.push_back(std::move(c));
+  }
+  if (!outHeading.empty() && outParagraphs.size() > 1 && outParagraphs.front() == outHeading) {
+    outParagraphs.erase(outParagraphs.begin());
   }
 }
 
@@ -597,6 +633,7 @@ struct EpubParseResult {
   int chapterCount = 1;
   int64_t charCount = 0;
   int64_t wordCount = 0;
+  std::vector<TextChapterSource> chapters;
   std::vector<BookPage> pages;
 };
 
@@ -999,10 +1036,16 @@ EpubParseResult parseEpub(const std::string& filePath, bool includePages) {
         std::string w;
         while (wiss >> w) res.wordCount++;
       }
+      if (!paras.empty()) {
+        res.chapters.push_back({chapTitle, heading, paras});
+      }
       auto chunked = paginateParagraphs(chapTitle, heading, paras);
       res.pages.insert(res.pages.end(),
                        std::make_move_iterator(chunked.begin()),
                        std::make_move_iterator(chunked.end()));
+    }
+    if (res.chapters.empty()) {
+      res.chapters.push_back({res.title, "", {"Không tìm thấy nội dung văn bản trong tệp EPUB này."}});
     }
     if (res.pages.empty()) {
       BookPage fallback;
@@ -2021,9 +2064,20 @@ void applyProgress(std::vector<BookItem>& books, const json& progJson) {
   for (auto& b : books) {
     if (!map.contains(b.id) || !map[b.id].is_object()) continue;
     const auto& s = map[b.id];
+    bool isTextBook = (b.format == BookFormat::EPUB || b.format == BookFormat::TXT);
+    int savedTot = jInt(s, "totalPages", 0);
+    if (isTextBook && savedTot > 0) {
+      b.totalPages = savedTot;
+      b.savedTotalPages = savedTot;
+    }
+    if (isTextBook && s.contains("charOffset") && s["charOffset"].is_number()) {
+      b.savedCharOffset = static_cast<size_t>(std::max<int64_t>(0, jI64(s, "charOffset", 0)));
+      b.hasSavedCharOffset = true;
+    }
     int total = std::max(1, b.totalPages);
     int rawPage = std::max(0, jInt(s, "currentPage", 0));
-    b.currentPage = b.needsPdfMeta ? rawPage : std::min(total - 1, rawPage);
+    bool deferUpperClamp = b.needsPdfMeta || (isTextBook && savedTot <= 0);
+    b.currentPage = deferUpperClamp ? rawPage : std::min(total - 1, rawPage);
     b.hasOpened = jBool(s, "hasOpened", false) || rawPage > 0;
     b.lastOpenedAt = jI64(s, "lastOpenedAt", 0);
     b.readingSeconds = std::max<int64_t>(0, jI64(s, "readingSeconds", 0));
@@ -2033,10 +2087,25 @@ void applyProgress(std::vector<BookItem>& books, const json& progJson) {
       for (const auto& p : s["bookmarks"]) {
         if (!p.is_number()) continue;
         int pi = static_cast<int>(std::llround(p.get<double>()));
-        if (pi >= 0 && (b.needsPdfMeta || pi < total)) {
+        if (pi >= 0 && (deferUpperClamp || pi < total)) {
           b.bookmarks.push_back(pi);
         }
       }
+      std::sort(b.bookmarks.begin(), b.bookmarks.end());
+      b.bookmarks.erase(std::unique(b.bookmarks.begin(), b.bookmarks.end()), b.bookmarks.end());
+    }
+    if (isTextBook && s.contains("bookmarkOffsets") && s["bookmarkOffsets"].is_array()) {
+      b.bookmarkOffsets.clear();
+      for (const auto& off : s["bookmarkOffsets"]) {
+        if (!off.is_number()) continue;
+        int64_t rawOff = static_cast<int64_t>(std::llround(off.get<double>()));
+        if (rawOff >= 0) {
+          b.bookmarkOffsets.push_back(static_cast<size_t>(rawOff));
+        }
+      }
+      std::sort(b.bookmarkOffsets.begin(), b.bookmarkOffsets.end());
+      b.bookmarkOffsets.erase(std::unique(b.bookmarkOffsets.begin(), b.bookmarkOffsets.end()),
+                              b.bookmarkOffsets.end());
     }
   }
 }
@@ -2183,7 +2252,7 @@ void BookStore::saveState(const PersistedStateBundle& bundle,
 
   json pbooks = json::object();
   for (const auto& b : books) {
-    pbooks[b.id] = {
+    json pb = {
       {"currentPage", b.currentPage},
       {"hasOpened", b.hasOpened || b.currentPage > 0},
       {"lastOpenedAt", b.lastOpenedAt},
@@ -2191,6 +2260,20 @@ void BookStore::saveState(const PersistedStateBundle& bundle,
       {"favorite", b.favorite},
       {"bookmarks", b.bookmarks},
     };
+    if (b.format == BookFormat::EPUB || b.format == BookFormat::TXT) {
+      pb["totalPages"] = std::max(1, b.totalPages);
+      if (b.hasSavedCharOffset || b.hasOpened || b.currentPage > 0) {
+        pb["charOffset"] = static_cast<int64_t>(b.savedCharOffset);
+      }
+      if (!b.bookmarkOffsets.empty()) {
+        json offs = json::array();
+        for (size_t off : b.bookmarkOffsets) {
+          offs.push_back(static_cast<int64_t>(off));
+        }
+        pb["bookmarkOffsets"] = std::move(offs);
+      }
+    }
+    pbooks[b.id] = std::move(pb);
   }
   json pj = {{"books", pbooks}};
   writeJsonAtomic(progressFile_, pj);
@@ -2204,9 +2287,18 @@ bool BookStore::loadBookPages(BookItem& book) {
 
   if (book.format == BookFormat::EPUB) {
     auto epub = parseEpub(book.filePath, true);
+    book.textChapters = std::move(epub.chapters);
+    book.textLayoutSig.clear();
+    if (epub.charCount > 0) {
+      book.charCount = epub.charCount;
+      book.wordCount = epub.wordCount;
+    }
+    if (epub.chapterCount > 0) book.chapterCount = epub.chapterCount;
     book.pages = std::move(epub.pages);
-    book.totalPages = std::max(1, static_cast<int>(book.pages.size()));
-    book.currentPage = std::min(book.currentPage, book.totalPages - 1);
+    if (book.savedTotalPages <= 0 && !book.hasSavedCharOffset) {
+      book.totalPages = std::max(1, static_cast<int>(book.pages.size()));
+      book.currentPage = std::min(book.currentPage, book.totalPages - 1);
+    }
     book.pagesLoaded = true;
     return true;
   }
@@ -2234,30 +2326,67 @@ bool BookStore::loadBookPages(BookItem& book) {
     }
     book.totalPages = std::max(1, static_cast<int>(book.pages.size()));
     book.currentPage = std::min(book.currentPage, book.totalPages - 1);
+    book.bookmarks.erase(std::remove_if(book.bookmarks.begin(), book.bookmarks.end(),
+                                        [&](int p) { return p < 0 || p >= book.totalPages; }),
+                         book.bookmarks.end());
     book.pagesLoaded = true;
     return true;
   }
 
   if (book.format == BookFormat::TXT) {
     std::string text = readFileString(book.filePath);
-    std::vector<std::string> paras;
-    std::string curPara;
+    if (text.size() >= 3 &&
+        static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+      text.erase(0, 3);
+    }
+    std::vector<std::string> rawLines;
     std::istringstream iss(text);
     std::string line;
+    int blankCount = 0;
+    int nonBlankCount = 0;
+    size_t totalNonBlankLen = 0;
     while (std::getline(iss, line)) {
       if (!line.empty() && line.back() == '\r') line.pop_back();
       std::string trimmed = collapseWhitespace(line);
       if (trimmed.empty()) {
-        if (!curPara.empty()) {
-          paras.push_back(std::move(curPara));
-          curPara.clear();
-        }
+        ++blankCount;
       } else {
-        if (!curPara.empty()) curPara.push_back(' ');
-        curPara += trimmed;
+        ++nonBlankCount;
+        totalNonBlankLen += trimmed.size();
+      }
+      rawLines.push_back(std::move(trimmed));
+    }
+    double avgLen = (nonBlankCount > 0) ? (static_cast<double>(totalNonBlankLen) / nonBlankCount) : 0.0;
+    bool hardWrappedGutenberg = (blankCount >= 2 && avgLen < 96.0);
+
+    std::vector<std::string> paras;
+    if (hardWrappedGutenberg) {
+      std::string curPara;
+      for (const auto& l : rawLines) {
+        if (l.empty()) {
+          if (!curPara.empty()) {
+            paras.push_back(std::move(curPara));
+            curPara.clear();
+          }
+        } else {
+          if (!curPara.empty()) curPara.push_back(' ');
+          curPara += l;
+        }
+      }
+      if (!curPara.empty()) paras.push_back(std::move(curPara));
+    } else {
+      for (auto& l : rawLines) {
+        if (!l.empty()) paras.push_back(std::move(l));
       }
     }
-    if (!curPara.empty()) paras.push_back(std::move(curPara));
+    if (paras.empty()) {
+      paras.push_back("Tệp văn bản trống.");
+    }
+    book.textChapters.clear();
+    book.textChapters.push_back({book.title, book.title, paras});
+    book.textLayoutSig.clear();
     book.pages = paginateParagraphs(book.title, book.title, paras);
     if (book.pages.empty()) {
       BookPage pg;
@@ -2265,8 +2394,10 @@ bool BookStore::loadBookPages(BookItem& book) {
       pg.paragraphs = {"Tệp văn bản trống."};
       book.pages.push_back(std::move(pg));
     }
-    book.totalPages = std::max(1, static_cast<int>(book.pages.size()));
-    book.currentPage = std::min(book.currentPage, book.totalPages - 1);
+    if (book.savedTotalPages <= 0 && !book.hasSavedCharOffset) {
+      book.totalPages = std::max(1, static_cast<int>(book.pages.size()));
+      book.currentPage = std::min(book.currentPage, book.totalPages - 1);
+    }
     book.pagesLoaded = true;
     return true;
   }
@@ -2317,6 +2448,9 @@ bool BookStore::loadBookPages(BookItem& book) {
       book.pages.push_back(std::move(pg));
     }
     book.currentPage = std::min(book.currentPage, book.totalPages - 1);
+    book.bookmarks.erase(std::remove_if(book.bookmarks.begin(), book.bookmarks.end(),
+                                        [&](int p) { return p < 0 || p >= book.totalPages; }),
+                         book.bookmarks.end());
     book.pagesLoaded = true;
     return true;
   }

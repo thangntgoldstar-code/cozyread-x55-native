@@ -135,9 +135,8 @@ void App::shutdown() {
     }
   }
 
-  if (!books_.empty()) {
-    store_.saveState(buildStateBundle(), books_);
-  }
+  saveDirty_ = false;
+  store_.saveState(buildStateBundle(), books_);
 
   readerView_.shutdown(gfx_);
   sfx_.shutdown();
@@ -225,7 +224,16 @@ const BookItem* App::findBookById(const std::string& id) const {
   return nullptr;
 }
 
-void App::rebuildFilteredBooks() {
+void App::rebuildFilteredBooks(bool preserveFocus) {
+  std::string focusId;
+  if (!pendingFocusBookId_.empty()) {
+    focusId = std::move(pendingFocusBookId_);
+    pendingFocusBookId_.clear();
+  } else if (preserveFocus && !filteredBooks_.empty()) {
+    int safeIdx = std::clamp(selectedIndex_, 0, static_cast<int>(filteredBooks_.size()) - 1);
+    focusId = filteredBooks_[safeIdx].id;
+  }
+
   filteredBooks_.clear();
   for (const auto& b : books_) {
     bool match = false;
@@ -296,6 +304,14 @@ void App::rebuildFilteredBooks() {
       break;
   }
 
+  if (!focusId.empty()) {
+    for (int i = 0; i < static_cast<int>(filteredBooks_.size()); ++i) {
+      if (filteredBooks_[i].id == focusId) {
+        selectedIndex_ = i;
+        break;
+      }
+    }
+  }
   filteredDirty_ = false;
   clampIndices();
 }
@@ -484,8 +500,9 @@ void App::selectFolder(const std::string& folderId) {
   sfx_.playFolderSwitch();
   activeFolder_ = folderId;
   selectedIndex_ = 0;
+  pendingFocusBookId_.clear();
   filteredDirty_ = true;
-  rebuildFilteredBooks();
+  rebuildFilteredBooks(false);
   requestVisibleBookThumbs();
   markDirtySave();
 }
@@ -501,12 +518,21 @@ void App::openBook(BookItem& book, bool silent, bool preserveHud) {
     store_.loadBookPages(book);
   }
 
+  bool nextShowHud = preserveHud ? showReaderHud_ : false;
+  if (book.format == BookFormat::EPUB || book.format == BookFormat::TXT) {
+    gfx_.reflowTextBook(book, settings_, nextShowHud);
+  }
+
   book.hasOpened = true;
   book.lastOpenedAt = nowEpochMs();
   if (!book.pages.empty()) {
     book.currentPage = anchorSpreadPage(book.currentPage,
                                         static_cast<int>(book.pages.size()),
                                         settings_.twoPageSpread);
+    if (!book.pages[book.currentPage].isImagePage && !book.hasSavedCharOffset) {
+      book.savedCharOffset = book.pages[book.currentPage].startCharOffset;
+      book.hasSavedCharOffset = true;
+    }
   } else if (book.totalPages > 0) {
     book.currentPage = anchorSpreadPage(book.currentPage,
                                         book.totalPages,
@@ -528,7 +554,7 @@ void App::openBook(BookItem& book, bool silent, bool preserveHud) {
   exitConfirmOpen_ = false;
 
   activeBookId_ = book.id;
-  if (!preserveHud) showReaderHud_ = false;
+  showReaderHud_ = nextShowHud;
   quickMenuOpen_ = false;
   tocOpen_ = false;
   zoomLevel_ = 1.0f;
@@ -552,6 +578,7 @@ void App::closeBook() {
   pendingTrigActive_ = false;
 
   if (!activeBookId_.empty()) {
+    pendingFocusBookId_ = activeBookId_;
     if (BookItem* ab = findBookById(activeBookId_)) {
       int add = std::min(60, std::max(0, static_cast<int>(readingAccumSec_)));
       if (add > 0) ab->readingSeconds += add;
@@ -576,9 +603,42 @@ void App::closeBook() {
 
 void App::restartBookFromBeginning(BookItem& book) {
   book.currentPage = 0;
+  book.savedCharOffset = 0;
+  book.hasSavedCharOffset = (book.format == BookFormat::EPUB || book.format == BookFormat::TXT);
   book.hasOpened = true;
   book.lastOpenedAt = nowEpochMs();
   openBook(book);
+}
+
+void App::reflowActiveTextBook() {
+  BookItem* ab = findBookById(activeBookId_);
+  if (!ab) return;
+  if (gfx_.reflowTextBook(*ab, settings_, showReaderHud_)) {
+    ab->currentPage = anchorSpreadPage(ab->currentPage,
+                                       static_cast<int>(ab->pages.size()),
+                                       settings_.twoPageSpread);
+    if (!ab->pages.empty() && ab->currentPage < static_cast<int>(ab->pages.size()) &&
+        !ab->pages[ab->currentPage].isImagePage && !ab->hasSavedCharOffset) {
+      ab->savedCharOffset = ab->pages[ab->currentPage].startCharOffset;
+      ab->hasSavedCharOffset = true;
+    }
+    readerView_.invalidateSpreadCache(true);
+    if (tocOpen_) {
+      if (tocTab_ == TocTab::Chapters) {
+        int cIdx = 0, cTot = 0;
+        std::string cTitle;
+        BookStore::getCurrentChapterInfo(*ab, cIdx, cTot, cTitle, settings_.twoPageSpread);
+        tocIndex_ = cIdx;
+      } else {
+        std::vector<int> bms = ab->bookmarks;
+        std::sort(bms.begin(), bms.end());
+        bms.erase(std::unique(bms.begin(), bms.end()), bms.end());
+        tocIndex_ = std::max(0, std::min(tocIndex_, static_cast<int>(bms.size()) - 1));
+      }
+    }
+    filteredDirty_ = true;
+    markNeedsRender(0.25f);
+  }
 }
 
 void App::turnPage(bool next) {
@@ -624,6 +684,11 @@ void App::turnPage(bool next) {
   panY_ = 0.0f;
   ab->currentPage = nextPage;
   ab->hasOpened = true;
+  if (!ab->pages.empty() && ab->currentPage < static_cast<int>(ab->pages.size()) &&
+      !ab->pages[ab->currentPage].isImagePage) {
+    ab->savedCharOffset = ab->pages[ab->currentPage].startCharOffset;
+    ab->hasSavedCharOffset = true;
+  }
 
   readerView_.invalidateSpreadCache();
   prefetchReaderPages(*ab);
@@ -646,6 +711,11 @@ void App::jumpToPage(int pageIdx, const std::string& customToast) {
     panY_ = 0.0f;
     ab->currentPage = clamped;
     ab->hasOpened = true;
+    if (!ab->pages.empty() && ab->currentPage < static_cast<int>(ab->pages.size()) &&
+        !ab->pages[ab->currentPage].isImagePage) {
+      ab->savedCharOffset = ab->pages[ab->currentPage].startCharOffset;
+      ab->hasSavedCharOffset = true;
+    }
     readerView_.invalidateSpreadCache();
     prefetchReaderPages(*ab);
     filteredDirty_ = true;
@@ -733,21 +803,40 @@ void App::toggleBookmark() {
   BookItem* ab = findBookById(activeBookId_);
   if (!ab) return;
   sfx_.playBookmark();
-  bool twoUp = settings_.twoPageSpread && ab->currentPage > 0 &&
-               (ab->currentPage + 1 < static_cast<int>(ab->pages.size()));
-  auto it = std::find(ab->bookmarks.begin(), ab->bookmarks.end(), ab->currentPage);
-  auto it2 = twoUp ? std::find(ab->bookmarks.begin(), ab->bookmarks.end(), ab->currentPage + 1)
+  int total = static_cast<int>(ab->pages.size());
+  int cur = std::clamp(ab->currentPage, 0, std::max(0, total - 1));
+  bool isTextBook = (ab->format == BookFormat::EPUB || ab->format == BookFormat::TXT);
+  bool twoUp = settings_.twoPageSpread && cur > 0 && (cur + 1 < total);
+  auto it = std::find(ab->bookmarks.begin(), ab->bookmarks.end(), cur);
+  auto it2 = twoUp ? std::find(ab->bookmarks.begin(), ab->bookmarks.end(), cur + 1)
                    : ab->bookmarks.end();
   if (it != ab->bookmarks.end() || it2 != ab->bookmarks.end()) {
-    if (it != ab->bookmarks.end()) ab->bookmarks.erase(it);
+    ab->bookmarks.erase(std::remove(ab->bookmarks.begin(), ab->bookmarks.end(), cur),
+                        ab->bookmarks.end());
     if (twoUp) {
-      ab->bookmarks.erase(std::remove(ab->bookmarks.begin(), ab->bookmarks.end(), ab->currentPage + 1),
+      ab->bookmarks.erase(std::remove(ab->bookmarks.begin(), ab->bookmarks.end(), cur + 1),
                           ab->bookmarks.end());
+    }
+    if (isTextBook && !ab->pages.empty()) {
+      ab->bookmarkOffsets.erase(
+          std::remove_if(ab->bookmarkOffsets.begin(), ab->bookmarkOffsets.end(),
+                         [&](size_t off) {
+                           int p = Gfx::pageForCharOffset(ab->pages, off);
+                           return p == cur || (twoUp && p == cur + 1);
+                         }),
+          ab->bookmarkOffsets.end());
     }
     showToast("Đã gỡ đánh dấu trang");
   } else {
-    ab->bookmarks.push_back(ab->currentPage);
+    ab->bookmarks.push_back(cur);
     std::sort(ab->bookmarks.begin(), ab->bookmarks.end());
+    ab->bookmarks.erase(std::unique(ab->bookmarks.begin(), ab->bookmarks.end()), ab->bookmarks.end());
+    if (isTextBook && !ab->pages.empty()) {
+      ab->bookmarkOffsets.push_back(ab->pages[cur].startCharOffset);
+      std::sort(ab->bookmarkOffsets.begin(), ab->bookmarkOffsets.end());
+      ab->bookmarkOffsets.erase(std::unique(ab->bookmarkOffsets.begin(), ab->bookmarkOffsets.end()),
+                                ab->bookmarkOffsets.end());
+    }
     showToast("Đã đánh dấu trang hiện tại");
   }
   filteredDirty_ = true;
@@ -760,7 +849,18 @@ void App::removeBookmarkPage(int pageIdx) {
   sfx_.playBookmark();
   ab->bookmarks.erase(std::remove(ab->bookmarks.begin(), ab->bookmarks.end(), pageIdx),
                       ab->bookmarks.end());
-  int nextCount = static_cast<int>(ab->bookmarks.size());
+  if ((ab->format == BookFormat::EPUB || ab->format == BookFormat::TXT) && !ab->pages.empty()) {
+    ab->bookmarkOffsets.erase(
+        std::remove_if(ab->bookmarkOffsets.begin(), ab->bookmarkOffsets.end(),
+                       [&](size_t off) {
+                         return Gfx::pageForCharOffset(ab->pages, off) == pageIdx;
+                       }),
+        ab->bookmarkOffsets.end());
+  }
+  std::vector<int> uniqueBms = ab->bookmarks;
+  std::sort(uniqueBms.begin(), uniqueBms.end());
+  uniqueBms.erase(std::unique(uniqueBms.begin(), uniqueBms.end()), uniqueBms.end());
+  int nextCount = static_cast<int>(uniqueBms.size());
   tocIndex_ = std::max(0, std::min(tocIndex_, std::max(0, nextCount - 1)));
   showToast("Đã xóa đánh dấu Trang " + std::to_string(pageIdx + 1));
   filteredDirty_ = true;
@@ -771,8 +871,10 @@ void App::toggleTwoPageLayout() {
   sfx_.playToggle();
   bool nextTwoPage = !settings_.twoPageSpread;
   settings_.twoPageSpread = nextTwoPage;
-  if (nextTwoPage) {
-    if (BookItem* ab = findBookById(activeBookId_)) {
+  if (BookItem* ab = findBookById(activeBookId_)) {
+    if (ab->format == BookFormat::EPUB || ab->format == BookFormat::TXT) {
+      reflowActiveTextBook();
+    } else if (nextTwoPage) {
       int total = static_cast<int>(ab->pages.size());
       if (total > 1) {
         int snapped = anchorSpreadPage(ab->currentPage, total, true);
@@ -785,7 +887,7 @@ void App::toggleTwoPageLayout() {
     }
   }
   showToast(nextTwoPage ? "Bố cục: 2 Trang" : "Bố cục: 1 Trang");
-  readerView_.invalidateSpreadCache();
+  readerView_.invalidateSpreadCache(true);
   markDirtySave();
 }
 
@@ -819,6 +921,7 @@ void App::cycleRotation() {
     }
   }
   settings_.rotation = kRotations[(curIdx + 1) % 4];
+  reflowActiveTextBook();
   showToast("Xoay màn hình: " + std::to_string(settings_.rotation) + "°");
   readerView_.invalidateSpreadCache();
   markDirtySave();
@@ -853,19 +956,23 @@ void App::startRescan() {
   if (isRescanning_.load()) return;
   if (rescanThread_.joinable()) rescanThread_.join();
 
+  if (saveDirty_) {
+    markDirtySave(true);
+  }
+
   sfx_.playFolderSwitch();
   isRescanning_ = true;
   rescanFinished_ = false;
   rescanStatus_ = "Đang quét Books/... và tạo cache cục bộ...";
 
-  std::vector<BookItem> snapshotBooks = books_;
-  rescanThread_ = std::thread([this, snapshotBooks = std::move(snapshotBooks)]() mutable {
+  rescanThread_ = std::thread([this]() {
+    std::vector<BookItem> rescannedBooks;
     std::vector<FolderTab> newFolders;
     int folderCount = 0;
-    store_.rescan(snapshotBooks, newFolders, folderCount);
+    store_.rescan(rescannedBooks, newFolders, folderCount);
     {
       std::lock_guard<std::mutex> lock(rescanMtx_);
-      rescanOutBooks_ = std::move(snapshotBooks);
+      rescanOutBooks_ = std::move(rescannedBooks);
       rescanOutFolders_ = std::move(newFolders);
       rescanOutFolderCount_ = folderCount;
     }
@@ -989,6 +1096,7 @@ void App::handleButton(HandheldButton rawBtn) {
       auto chaps = BookStore::getBookChapters(*ab);
       auto bms = ab->bookmarks;
       std::sort(bms.begin(), bms.end());
+      bms.erase(std::unique(bms.begin(), bms.end()), bms.end());
       int listLen = (tocTab_ == TocTab::Chapters) ? static_cast<int>(chaps.size())
                                                   : static_cast<int>(bms.size());
 
@@ -1077,9 +1185,13 @@ void App::handleButton(HandheldButton rawBtn) {
           markDirtySave();
         } else if (quickMenuIndex_ == 2) {
           sfx_.playToggle();
-          settings_.fontSize = std::clamp(settings_.fontSize + delta, 13, 24);
-          readerView_.invalidateSpreadCache();
-          markDirtySave();
+          int nextSize = std::clamp(settings_.fontSize + delta, 13, 24);
+          if (nextSize != settings_.fontSize) {
+            settings_.fontSize = nextSize;
+            reflowActiveTextBook();
+            readerView_.invalidateSpreadCache();
+            markDirtySave();
+          }
         } else if (quickMenuIndex_ == 3) {
           sfx_.playToggle();
           settings_.brightness = std::clamp(settings_.brightness + delta * 5, 20, 100);
@@ -1128,6 +1240,7 @@ void App::handleButton(HandheldButton rawBtn) {
     if (btn == HandheldButton::SELECT) {
       sfx_.playToggle();
       showReaderHud_ = !showReaderHud_;
+      reflowActiveTextBook();
       if (zoomLevel_ > 1.01f) {
         float maxX = 0.0f, maxY = 0.0f;
         getPanBounds(zoomLevel_, settings_.rotation, showReaderHud_, maxX, maxY);
@@ -1201,6 +1314,7 @@ void App::handleButton(HandheldButton rawBtn) {
       if (showReaderHud_) {
         sfx_.playToggle();
         showReaderHud_ = false;
+        reflowActiveTextBook();
         readerView_.invalidateSpreadCache();
         markDirtySave();
       } else if (zoomLevel_ > 1.01f) {
@@ -1338,8 +1452,9 @@ void App::handleButton(HandheldButton rawBtn) {
           int next = (cur + delta + 9) % 9;
           settings_.sortBy = getSortModes()[next].mode;
           selectedIndex_ = 0;
+          pendingFocusBookId_.clear();
           filteredDirty_ = true;
-          rebuildFilteredBooks();
+          rebuildFilteredBooks(false);
           showToast(std::string("Sắp xếp: ") + getSortModes()[next].label);
           markDirtySave();
         } else if (settingsRow_ == 4) {
@@ -1529,6 +1644,9 @@ void App::update(float realDt) {
     if (BookItem* b = findBookById(u.bookId)) {
       b->totalPages = std::max(1, u.totalPages);
       b->currentPage = std::min(b->currentPage, b->totalPages - 1);
+      b->bookmarks.erase(std::remove_if(b->bookmarks.begin(), b->bookmarks.end(),
+                                        [&](int p) { return p < 0 || p >= b->totalPages; }),
+                         b->bookmarks.end());
       b->needsPdfMeta = false;
       if (!u.title.empty()) b->title = u.title;
       if (!u.author.empty()) b->author = u.author;
@@ -1588,7 +1706,7 @@ void App::update(float realDt) {
     if (!folderExists) activeFolder_ = "all";
 
     filteredDirty_ = true;
-    rebuildFilteredBooks();
+    rebuildFilteredBooks(true);
     for (const auto& b : books_) gfx_.invalidateBookCover(b.id);
     preloadAssets();
 
@@ -1685,10 +1803,15 @@ void App::update(float realDt) {
   }
 
   if (filteredDirty_) {
-    rebuildFilteredBooks();
+    rebuildFilteredBooks(true);
   }
 
-  if (const BookItem* ab = findBookById(activeBookId_)) {
+  if (BookItem* ab = findBookById(activeBookId_)) {
+    if ((ab->format == BookFormat::EPUB || ab->format == BookFormat::TXT) &&
+        !ab->textChapters.empty() &&
+        ab->textLayoutSig != Gfx::makeTextLayoutSig(settings_, showReaderHud_)) {
+      reflowActiveTextBook();
+    }
     ReaderRenderContext rctx{
       *ab,
       settings_,
@@ -1791,10 +1914,12 @@ void App::render() {
 
     if (searchOpen_) {
       std::string folderLabel = "Tất cả";
-      for (const auto& f : folderTabs_) {
-        if (f.id == activeFolder_) {
-          folderLabel = f.label;
-          break;
+      if (!filteredBooks_.empty()) {
+        for (const auto& f : folderTabs_) {
+          if (f.id == activeFolder_) {
+            folderLabel = f.label;
+            break;
+          }
         }
       }
       modals_.renderSearchModal(gfx_,

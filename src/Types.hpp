@@ -169,10 +169,25 @@ struct BookChapterEntry {
   int pageCount = 1;
 };
 
+struct BookParaLine {
+  std::vector<std::string> lines;
+  bool continuesAfter = false;
+  bool hasDropCap = false;
+  std::string dropCapChar;
+};
+
+struct TextChapterSource {
+  std::string chapterTitle;
+  std::string heading;
+  std::vector<std::string> paragraphs;
+};
+
 struct BookPage {
   std::string chapter;
   std::string heading;
   std::vector<std::string> paragraphs;
+  std::vector<BookParaLine> laidOutParas;
+  size_t startCharOffset = 0;
   // For CBZ: "cbz:<bookId>:<idx>" ; For PDF: "pdf:<bookId>:<idx>"
   std::string imageKey;
   bool isImagePage = false;
@@ -211,8 +226,14 @@ struct BookItem {
   int64_t readingSeconds = 0;
   bool favorite = false;
   std::vector<int> bookmarks;
+  std::vector<size_t> bookmarkOffsets;
 
   std::vector<BookPage> pages;
+  std::vector<TextChapterSource> textChapters;
+  std::string textLayoutSig;
+  size_t savedCharOffset = 0;
+  bool hasSavedCharOffset = false;
+  int savedTotalPages = 0;
   bool pagesLoaded = false;
   bool needsPdfMeta = false;
 
